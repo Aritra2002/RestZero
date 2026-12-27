@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-3e5372f9a5dcdd76
+
+[workspace]
+resolver = "2"
+members = ["core", "daemon", "ui", "restzerod-win"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["Aritra Naskar <https://github.com/aritra2002>"]
+repository = "https://github.com/aritra2002/restzero"
+license = "AGPL-3.0-or-later"
+
+[profile.release]
+lto = true
+strip = true

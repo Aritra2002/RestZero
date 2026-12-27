@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-a7b85aba2b471341
+
+[package]
+name = "restzerod"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "RestZero daemon: evdev grab -> calibrate -> uinput virtual pad + web dashboard"
+
+[dependencies]
+restzero-core = { path = "../core" }
+evdev = "0.12"
+ctrlc = "3"
+libc = "0.2"

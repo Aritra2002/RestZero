@@ -1,0 +1,35 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime state (daemon logs, PID files, sockets)
+/run/
+*.log
+*.pid
+*.sock
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local environment / secrets
+.env
+.env.*
+!.env.example
+
+# Editor and OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local build/debug leftovers
+*.bak
+*.orig
+*.rej

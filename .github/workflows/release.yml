@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-b0158bd181015c66
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag, version, changelog and headers
+        run: |
+          python3 -B scripts/provenance.py verify
+          python3 -B scripts/release-notes.py "$GITHUB_REF_NAME" \
+            > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux and MinGW build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-mingw-w64-x86-64 \
+            gcc-mingw-w64-x86-64 \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            pkg-config \
+            zip
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build Linux binaries
+        run: cargo build --release --workspace
+
+      - name: Build Windows binaries
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu \
+            -p restzerod-win -p restzero-ui --bins
+
+      - name: Verify binary provenance and manifest
+        run: |
+          python3 -B scripts/make-manifest.py
+          ./scripts/verify-provenance.sh --require-binaries
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          dist="$RUNNER_TEMP/dist"
+          stage="$RUNNER_TEMP/stage"
+          rm -rf "$dist" "$stage"
+          mkdir -p "$dist" "$stage"
+
+          linux_name="restzero-${tag}-linux-x86_64"
+          linux_dir="$stage/$linux_name"
+          mkdir -p "$linux_dir"
+          cp target/release/restzerod target/release/restzero-ui "$linux_dir/"
+          cp scripts/start.sh scripts/stop.sh "$linux_dir/"
+          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$linux_dir/"
+          chmod +x \
+            "$linux_dir/restzerod" \
+            "$linux_dir/restzero-ui" \
+            "$linux_dir/start.sh" \
+            "$linux_dir/stop.sh"
+          tar -C "$stage" -czf "$dist/$linux_name.tar.gz" "$linux_name"
+
+          win_name="restzero-${tag}-windows-x86_64"
+          win_dir="$stage/$win_name"
+          mkdir -p "$win_dir/docs"
+          cp \
+            target/x86_64-pc-windows-gnu/release/restzero.exe \
+            target/x86_64-pc-windows-gnu/release/restzerod-win.exe \
+            target/x86_64-pc-windows-gnu/release/restzero-ui.exe \
+            "$win_dir/"
+          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$win_dir/"
+          cp docs/windows-setup.md "$win_dir/docs/"
+          (cd "$stage" && zip -r -9 "$dist/$win_name.zip" "$win_name")
+
+          cp MANIFEST.sha256 "$dist/"
+          (
+            cd "$dist"
+            sha256sum \
+              "restzero-${tag}-linux-x86_64.tar.gz" \
+              "restzero-${tag}-windows-x86_64.zip" \
+              MANIFEST.sha256 > SHA256SUMS
+          )
+          ls -l "$dist"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          dist="$RUNNER_TEMP/dist"
+          gh release create "$tag" \
+            "$dist/restzero-${tag}-linux-x86_64.tar.gz" \
+            "$dist/restzero-${tag}-windows-x86_64.zip" \
+            "$dist/MANIFEST.sha256" \
+            "$dist/SHA256SUMS" \
+            --title "RestZero ${tag}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --verify-tag

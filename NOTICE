@@ -1,0 +1,32 @@
+RestZero
+Copyright (C) 2026 Aritra Naskar
+
+Author:      Aritra Naskar
+GitHub:      https://github.com/aritra2002
+Repository:  https://github.com/aritra2002/restzero
+
+Aritra Naskar is the original author and project maintainer. Contributors
+retain copyright in their own contributions, which are licensed under
+AGPL-3.0-or-later. See CONTRIBUTING.md for the DCO contribution terms.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+The full license text is in the LICENSE file.
+
+Corresponding Source for released binaries is the repository above.
+Source attribution and verifiable provenance are described in
+PROVENANCE.md.
+
+Third-party components keep their own licenses. In particular, the
+bundled ViGEmBus installer in restzerod-win/vendor/ is distributed under
+its own license (see restzerod-win/vendor/LICENSE-ViGEmBus.txt).

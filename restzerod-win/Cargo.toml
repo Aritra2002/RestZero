@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-a49319e4edca662b
+
+[package]
+name = "restzerod-win"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "RestZero Windows backend: XInput -> calibrate -> ViGEmBus virtual pad (one-file app with embedded driver installer)"
+
+[lib]
+name = "restzerod_win"
+path = "src/lib.rs"
+
+# Headless engine (console log).
+[[bin]]
+name = "restzerod-win"
+path = "src/main.rs"
+
+# The one file the user double-clicks: driver install + engine + dashboard.
+[[bin]]
+name = "restzero"
+path = "src/bin/restzero.rs"
+
+[dependencies]
+restzero-core = { path = "../core" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3"
+vigem-client = "0.1"
+winapi = { version = "0.3", features = [
+    "xinput",
+    "shellapi",
+    "synchapi",
+    "processthreadsapi",
+    "handleapi",
+    "winbase",
+    "winnt",
+    "winuser",
+    "consoleapi",
+    "wincon",
+    "fileapi",
+    "processenv",
+    "errhandlingapi",
+] }
+# One-file app: the dashboard runs in-process (engine talks to it over the
+# local status API exactly as when it is a separate .exe).
+restzero-ui = { path = "../ui" }
+eframe = "0.29"

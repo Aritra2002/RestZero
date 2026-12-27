@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-c5431fb38eaca038
+
+# Default owner: the project maintainer reviews every change.
+* @aritra2002
+
+# License, attribution and provenance-sensitive paths need maintainer approval.
+/assets/branding/ @aritra2002
+/LICENSE @aritra2002
+/NOTICE @aritra2002
+/README.md @aritra2002
+/PROVENANCE.md @aritra2002
+/CONTRIBUTING.md @aritra2002
+/MANIFEST.sha256 @aritra2002
+/scripts/provenance.py @aritra2002
+/scripts/make-manifest.py @aritra2002
+/scripts/verify-provenance.sh @aritra2002
+/core/build.rs @aritra2002
+/core/src/provenance.rs @aritra2002
+/.github/ @aritra2002

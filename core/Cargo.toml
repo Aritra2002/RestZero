@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+# dFX:AN-0c70c886791636d5
+
+[package]
+name = "restzero-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "RestZero platform-independent stick-drift calibration: recentering, deadzone, auto-recalibration"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

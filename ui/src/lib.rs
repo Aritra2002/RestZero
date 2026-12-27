@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
+// dFX:AN-a8ff8d761d05307b
+
+//! RestZero UI library — the egui dashboard, embeddable in the one-file
+//! Windows app (`restzero.exe`) as well as built standalone (`restzero-ui`).
+
+pub mod api;
+pub mod app;
+
+use std::sync::mpsc;
+use std::sync::Arc;
+
+/// Open the dashboard window. Blocks until the window is closed.
+pub fn run_dashboard() -> eframe::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    api::spawn_poller(tx);
+
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../assets/branding/restzero-256.png"
+    ))
+    .expect("embedded RestZero icon PNG is valid");
+    let title = format!(
+        "RestZero {} — {} (@{})",
+        restzero_core::provenance::VERSION,
+        restzero_core::provenance::AUTHOR,
+        restzero_core::provenance::GITHUB_USER
+    );
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size(app::WINDOW)
+            // Fixed layout: the dashboard computes every rectangle from
+            // the window size, so manual resizing is disabled — the
+            // maximize button still works and the layout just grows.
+            .with_resizable(false)
+            .with_maximize_button(true)
+            .with_icon(Arc::new(icon))
+            .with_title(title),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RestZero",
+        options,
+        Box::new(|_cc| Ok(Box::new(app::App::new(rx)))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embedded_brand_icon_decodes() {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+            "../../assets/branding/restzero-256.png"
+        ))
+        .expect("embedded RestZero icon is a valid PNG");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(
+            icon.rgba.chunks_exact(4).any(|px| px[3] == 0),
+            "rounded tile corners stay transparent"
+        );
+    }
+}
