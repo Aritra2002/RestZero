@@ -14,6 +14,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-28
+
 ### Added
 
 - Calibration Deck dashboard overhaul: new Calibration Deck shell (default
