@@ -2,60 +2,68 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-167f0a37855bf3a1
 
-//! Single-window dashboard — a fixed, non-resizable bento layout.
+//! Calibration Deck — the RestZero dashboard.
 //!
-//! Every section derives its rectangle from the window rect, so all
-//! controls fit without scrolling at the default size (920x620) and
-//! grow proportionally when the window is maximized. The window itself
-//! cannot be resized manually; the maximize button still works.
+//! A resizable native dashboard with a fixed logical composition: header
+//! brand/connection lockup and actions, collapsible rescue drawer, hero Stick
+//! Stage with triggers, drift history and schematic controller inputs, plus
+//! standby states for startup, missing controller and offline engine.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, Shape, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
 
 use crate::api::{self, Status};
+use crate::icons::Icon;
+use crate::motion;
+use crate::theme::{self, *};
+use crate::widgets::history::{HistoryPanel, RecenterMarker, HISTORY};
+use crate::widgets::inputs::Inputs;
+use crate::widgets::standby::{Standby, StandbyKind};
+use crate::widgets::stick_stage::StickStage;
+use crate::widgets::triggers::Triggers;
+use crate::widgets::{self, ButtonStyle};
 
-/// 60 seconds of history at the 30 Hz poll rate.
-const HISTORY: usize = 60 * 30;
+/// Default window size for the Calibration Deck.
+pub const WINDOW: [f32; 2] = [1120.0, 720.0];
+/// Minimum usable window size — everything still fits without scrolling.
+pub const MIN_WINDOW: [f32; 2] = [960.0, 640.0];
 
-/// XInput `wButtons` bits in dashboard order: dpad, system, shoulders,
-/// face. (The Guide bit 0x0400 is never reported by XInput — skipped.)
-/// Split 7 + 7 into two lamp rows.
-const BUTTONS: [(&str, u32); 14] = [
-    ("↑", 0x0001),
-    ("↓", 0x0002),
-    ("←", 0x0004),
-    ("→", 0x0008),
-    ("Start", 0x0010),
-    ("Back", 0x0020),
-    ("L3", 0x0040),
-    ("R3", 0x0080),
-    ("LB", 0x0100),
-    ("RB", 0x0200),
-    ("A", 0x1000),
-    ("B", 0x2000),
-    ("X", 0x4000),
-    ("Y", 0x8000),
-];
+const HEADER_H: f32 = 46.0;
+const FOOTER_H: f32 = 22.0;
+const RESCUE_H: f32 = 58.0;
+const STARTUP_GRACE: f64 = 1.4;
 
-/// Fixed default window size — the layout is computed to fit exactly.
-pub const WINDOW: [f32; 2] = [920.0, 620.0];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    Connecting,
+    Waiting,
+    Offline,
+    Connected,
+}
 
-// ── palette ────────────────────────────────────────────────────────────
-const BG: Color32 = Color32::from_rgb(12, 12, 15);
-const CARD: Color32 = Color32::from_rgb(20, 20, 25);
-const CARD_EDGE: Color32 = Color32::from_rgb(34, 34, 42);
-const INSET: Color32 = Color32::from_rgb(9, 9, 12);
-const GREEN: Color32 = Color32::from_rgb(77, 208, 128);
-const BLUE: Color32 = Color32::from_rgb(116, 176, 255);
-const ORANGE: Color32 = Color32::from_rgb(232, 158, 66);
-const TEXT: Color32 = Color32::from_gray(232);
-const DIM: Color32 = Color32::from_gray(152);
-const FAINT: Color32 = Color32::from_gray(105);
-const LAMP_OFF: Color32 = Color32::from_rgb(28, 28, 34);
-const LAMP_OFF_TXT: Color32 = Color32::from_gray(120);
+impl ViewKind {
+    fn standby(self) -> Option<StandbyKind> {
+        match self {
+            ViewKind::Connecting => Some(StandbyKind::Connecting),
+            ViewKind::Waiting => Some(StandbyKind::Waiting),
+            ViewKind::Offline => Some(StandbyKind::Offline),
+            ViewKind::Connected => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderAction {
+    Recalibrate,
+    Reset,
+    Console { shown: bool },
+    Rescue,
+}
 
 pub struct App {
     rx: Receiver<Result<Status, String>>,
@@ -63,12 +71,36 @@ pub struct App {
     /// Rolling samples for 60 s, 8 channels:
     /// `[L out x, R out x, L raw x, R raw x, L out y, R out y, L raw y, R raw y]`.
     history: VecDeque<[f64; 8]>,
-    /// (text, shown-until) flash feedback for button presses.
+    total_samples: u64,
+    markers: Vec<RecenterMarker>,
+    /// (text, shown-until) flash feedback for actions.
     notice: Option<(String, Instant)>,
-    /// Logo mark texture, loaded once from the embedded PNG.
     logo: Option<egui::TextureHandle>,
-    /// One-time theme/viewport setup.
     styled: bool,
+
+    reduced: bool,
+    started_at: Option<f64>,
+    seen_api: bool,
+    view_kind: Option<ViewKind>,
+    view_start: f64,
+    conn_mix: f32,
+
+    rescue_open: bool,
+    rescue_anim: f32,
+
+    show_l: bool,
+    show_r: bool,
+
+    last_center: [Option<[f64; 2]>; 2],
+    last_rest: [Option<f64>; 2],
+    last_recenter_at: [Option<f64>; 2],
+    last_rest_flash_at: [Option<f64>; 2],
+
+    stick_stage: StickStage,
+    triggers: Triggers,
+    inputs: Inputs,
+    history_panel: HistoryPanel,
+    standby: Standby,
 }
 
 impl App {
@@ -77,16 +109,51 @@ impl App {
             rx,
             status: None,
             history: VecDeque::with_capacity(HISTORY),
+            total_samples: 0,
+            markers: Vec::new(),
             notice: None,
             logo: None,
             styled: false,
+            reduced: motion::preferred_reduced_motion(),
+            started_at: None,
+            seen_api: false,
+            view_kind: None,
+            view_start: 0.0,
+            conn_mix: 0.0,
+            rescue_open: false,
+            rescue_anim: 0.0,
+            show_l: true,
+            show_r: true,
+            last_center: [None, None],
+            last_rest: [None, None],
+            last_recenter_at: [None, None],
+            last_rest_flash_at: [None, None],
+            stick_stage: StickStage::new(),
+            triggers: Triggers::new(),
+            inputs: Inputs::new(),
+            history_panel: HistoryPanel::new(),
+            standby: Standby::new(),
         }
     }
 
-    fn drain_poller(&mut self) {
+    fn clear_live_state(&mut self) {
+        self.history.clear();
+        self.markers.clear();
+        self.last_center = [None, None];
+        self.last_rest = [None, None];
+        self.last_recenter_at = [None, None];
+        self.last_rest_flash_at = [None, None];
+        self.stick_stage.reset();
+        self.triggers.reset();
+        self.inputs.reset();
+        self.history_panel.reset();
+    }
+
+    fn drain_poller(&mut self, now: f64) {
         loop {
             match self.rx.try_recv() {
                 Ok(Ok(s)) => {
+                    self.seen_api = true;
                     if s.connected {
                         self.history.push_back([
                             s.left.out[0],
@@ -101,19 +168,70 @@ impl App {
                         if self.history.len() > HISTORY {
                             self.history.pop_front();
                         }
+                        self.total_samples = self.total_samples.wrapping_add(1);
+
+                        let sticks = [&s.left, &s.right];
+                        for (i, stick) in sticks.into_iter().enumerate() {
+                            match self.last_center[i] {
+                                Some(prev) => {
+                                    let dx = stick.center[0] - prev[0];
+                                    let dy = stick.center[1] - prev[1];
+                                    if (dx * dx + dy * dy).sqrt() > 0.0025 {
+                                        self.last_center[i] = Some(stick.center);
+                                        let throttled = self.last_recenter_at[i]
+                                            .is_some_and(|t| now - t < 0.5);
+                                        if !throttled {
+                                            self.last_recenter_at[i] = Some(now);
+                                            self.markers.push(RecenterMarker {
+                                                abs_index: self
+                                                    .total_samples
+                                                    .saturating_sub(1),
+                                                stick: i,
+                                                at_time: now,
+                                            });
+                                            self.stick_stage.trigger_lock(i, now);
+                                        }
+                                    }
+                                }
+                                None => self.last_center[i] = Some(stick.center),
+                            }
+                            if self.markers.len() > 48 {
+                                self.markers.remove(0);
+                            }
+                        }
+                        for i in 0..2 {
+                            let rest = s.triggers.rest[i];
+                            match self.last_rest[i] {
+                                Some(prev) if (rest - prev).abs() > 0.002 => {
+                                    self.last_rest[i] = Some(rest);
+                                    let throttled = self.last_rest_flash_at[i]
+                                        .is_some_and(|t| now - t < 0.4);
+                                    if !throttled {
+                                        self.last_rest_flash_at[i] = Some(now);
+                                        self.triggers.trigger_rest(i, now);
+                                    }
+                                }
+                                None => self.last_rest[i] = Some(rest),
+                                _ => {}
+                            }
+                        }
                     } else {
-                        self.history.clear();
+                        self.clear_live_state();
                     }
                     self.status = Some(s);
                 }
                 Ok(Err(_)) => {
                     self.status = None;
-                    self.history.clear();
+                    self.clear_live_state();
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
         }
+
+        let base = self.total_samples.saturating_sub(self.history.len() as u64);
+        self.markers
+            .retain(|m| (now - m.at_time) < 3.0 && m.abs_index >= base);
     }
 
     fn flash(&mut self, msg: impl Into<String>) {
@@ -124,32 +242,51 @@ impl App {
         self.status.as_ref().is_some_and(|s| s.connected)
     }
 
-    /// Dark theme with the dashboard palette; runs once.
+    fn current_kind(&self, now: f64) -> ViewKind {
+        match &self.status {
+            Some(s) if s.connected => ViewKind::Connected,
+            Some(_) => ViewKind::Waiting,
+            None => {
+                let in_grace = !self.seen_api
+                    && now - self.started_at.unwrap_or(now) < STARTUP_GRACE;
+                if in_grace {
+                    ViewKind::Connecting
+                } else {
+                    ViewKind::Offline
+                }
+            }
+        }
+    }
+
+    /// View crossfade progress: `(alpha, settle_y)`.
+    fn view_progress(&self, now: f64, reduced: bool, kind: ViewKind) -> (f32, f32) {
+        let elapsed = (now - self.view_start).max(0.0) as f32;
+        let duration = if kind == ViewKind::Connecting {
+            0.20
+        } else if reduced {
+            0.10
+        } else {
+            0.22
+        };
+        let raw = (elapsed / duration).clamp(0.0, 1.0);
+        let eased = motion::ease_out_cubic(raw);
+        let settle = if reduced {
+            0.0
+        } else {
+            (1.0 - eased) * 6.0
+        };
+        (eased, settle)
+    }
+
+    /// Dark visuals, embedded typefaces and the brand mark; runs once.
     fn apply_style(&mut self, ctx: &egui::Context) {
         if self.styled {
             return;
         }
         self.styled = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(
-            egui::SystemTheme::Dark,
-        ));
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.window_fill = BG;
-        v.extreme_bg_color = INSET;
-        v.selection.bg_fill = GREEN;
-        v.selection.stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(90));
-        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, CARD_EDGE);
-        v.widgets.inactive.bg_fill = LAMP_OFF;
-        v.widgets.hovered.bg_fill = Color32::from_rgb(40, 40, 50);
-        v.widgets.active.bg_fill = GREEN;
-        v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, Color32::BLACK);
-        v.slider_trailing_fill = true;
-        ctx.set_visuals(v);
-        ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::new(8.0, 6.0);
-            s.spacing.button_padding = Vec2::new(10.0, 4.0);
-        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+        theme::install(ctx);
+
         let icon = eframe::icon_data::from_png_bytes(include_bytes!(
             "../../assets/branding/restzero-64.png"
         ))
@@ -168,926 +305,776 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_poller();
-        // The poller thread can't wake egui itself — keep repainting so
-        // fresh status (and every button tap) appears instantly, even
-        // with the mouse motionless. 30 Hz while data flows, slower when
-        // the backend is unreachable (also expires any notice).
-        ctx.request_repaint_after(if self.status.is_some() {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_millis(250)
-        });
+        let now = ctx.input(|i| i.time);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        if self.started_at.is_none() {
+            self.started_at = Some(now);
+        }
         self.apply_style(ctx);
+        self.drain_poller(now);
 
+        // Expire flash notices.
+        if let Some((_, until)) = &self.notice {
+            if Instant::now() >= *until {
+                self.notice = None;
+            }
+        }
+
+        let kind = self.current_kind(now);
+        if self.view_kind != Some(kind) {
+            self.view_kind = Some(kind);
+            self.view_start = now;
+        }
+        let target_mix = if self.connected() { 1.0 } else { 0.0 };
+        self.conn_mix = motion::transition(
+            self.conn_mix,
+            target_mix,
+            dt,
+            0.22,
+            self.reduced,
+        );
+
+        let rescue_supported = self.rescue_supported();
+        if !rescue_supported {
+            self.rescue_open = false;
+        }
+        let rescue_target = if self.rescue_open && rescue_supported {
+            1.0
+        } else {
+            0.0
+        };
+        self.rescue_anim = motion::transition(
+            self.rescue_anim,
+            rescue_target,
+            dt,
+            0.22,
+            self.reduced,
+        );
+
+        // The poller runs on its own thread; repaint on a 60 fps cadence so
+        // telemetry springs, ripples and radar sweeps stay smooth.
+        let repaint_ms = if self.status.is_some() || !self.reduced {
+            16
+        } else {
+            120
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+
+        let reduced = self.reduced;
         egui::CentralPanel::default()
             .frame(egui::Frame {
-                inner_margin: egui::Margin::same(14.0),
-                fill: BG,
+                inner_margin: egui::Margin::same(0.0),
+                fill: CHASSIS,
                 ..Default::default()
             })
             .show(ctx, |ui| {
-                self.header(ui);
-                ui.separator();
-                // Reserve the footer row first, then hand the rest of
-                // the window to the cards: nothing ever overflows.
-                let sp = ui.spacing().item_spacing.y;
-                let footer_h =
-                    sp + 1.0 + sp + ui.text_style_height(&egui::TextStyle::Small);
-                let main_h = (ui.available_height() - footer_h).max(160.0);
-                let (main, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), main_h),
-                    egui::Sense::hover(),
+                let full = ui.max_rect();
+                let painter = ui.painter().clone();
+                theme::paint_backdrop(&painter, full);
+
+                let margin = if full.width() < 1000.0 { 16.0 } else { 18.0 };
+                let inner = full.shrink(margin);
+                let header_rect = Rect::from_min_size(
+                    inner.min,
+                    Vec2::new(inner.width(), HEADER_H),
                 );
-                if self.connected() {
-                    self.dashboard(ui, main);
-                } else {
-                    self.disconnected(ui, main);
+                let (alpha, settle) = self.view_progress(now, reduced, kind);
+                self.header(ui, header_rect, now, dt, reduced, alpha, settle);
+
+                let mut y = header_rect.bottom() + 10.0;
+                if self.rescue_anim > 0.002 && rescue_supported {
+                    let eased = motion::ease_out_cubic(self.rescue_anim);
+                    let h = RESCUE_H * eased;
+                    let drawer = Rect::from_min_size(
+                        Pos2::new(inner.left(), y),
+                        Vec2::new(inner.width(), h),
+                    );
+                    let connected = self.connected();
+                    let a = self.rescue_anim;
+                    ui.scope_builder(UiBuilder::new().max_rect(drawer), |ui| {
+                        ui.set_clip_rect(drawer);
+                        ui.multiply_opacity(a);
+                        self.rescue_drawer(ui, drawer, connected, reduced);
+                    });
+                    y += h + 10.0 * eased;
                 }
-                ui.separator();
-                self.footer(ui);
+
+                let footer_rect = Rect::from_min_size(
+                    Pos2::new(inner.left(), inner.bottom() - FOOTER_H),
+                    Vec2::new(inner.width(), FOOTER_H),
+                );
+                let main = Rect::from_min_max(
+                    Pos2::new(inner.left(), y),
+                    Pos2::new(inner.right(), (footer_rect.top() - 8.0).max(y + 120.0)),
+                );
+
+                if alpha > 0.001 {
+                    let shifted = main.translate(Vec2::new(0.0, settle));
+                    ui.scope_builder(UiBuilder::new().max_rect(shifted), |ui| {
+                        ui.set_clip_rect(full);
+                        ui.multiply_opacity(alpha);
+                        match kind {
+                            ViewKind::Connected => {
+                                self.dashboard(ui, shifted, now, dt, reduced);
+                            }
+                            other => {
+                                if let Some(sk) = other.standby() {
+                                    let copied = self.standby.draw(
+                                        ui, shifted, sk, now, dt, reduced,
+                                    );
+                                    if copied {
+                                        self.flash("Command copied to clipboard");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                self.footer(ui, footer_rect, reduced);
             });
     }
 }
 
 impl App {
-    /// Two-row header: identity + app actions on top, dedicated D-pad
-    /// rescue controls below when the backend supports them. Every control
-    /// stays visible at 920x620 and scales with the window.
-    fn header(&mut self, ui: &mut egui::Ui) {
-        // Row 1 — live identity on the left, console + actions on the right.
-        ui.horizontal(|ui| {
-            let (dot, text) = match &self.status {
-                Some(s) if s.connected => (
-                    Color32::from_rgb(70, 200, 120),
-                    s.device.clone(),
-                ),
-                Some(s) => (
-                    Color32::from_rgb(230, 120, 60),
-                    if s.device.is_empty() {
-                        "waiting for controller".to_string()
-                    } else {
-                        s.device.clone()
-                    },
-                ),
-                None => (
-                    Color32::from_rgb(230, 120, 60),
-                    "backend not reachable — is the engine running?".to_string(),
-                ),
-            };
-            // RestZero mark + Rest (white) / Zero (green) wordmark.
-            if let Some(logo) = &self.logo {
-                ui.add(
-                    egui::Image::new(egui::load::SizedTexture::new(
-                        logo.id(),
-                        Vec2::splat(28.0),
-                    ))
-                    .fit_to_exact_size(Vec2::splat(28.0)),
-                )
-                .on_hover_text(restzero_core::provenance::version("RestZero"));
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(
-                    egui::RichText::new("Rest")
-                        .size(16.5)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(
-                    egui::RichText::new("Zero")
-                        .size(16.5)
-                        .strong()
-                        .color(GREEN),
-                );
-            })
-            .response
-            .on_hover_text(restzero_core::provenance::version("RestZero"));
-            ui.add_space(4.0);
-
-            // Painted dot — the "●" glyph isn't in egui's bundled fonts
-            // and renders as tofu on some systems.
-            let (dot_rect, _) = ui.allocate_exact_size(
-                Vec2::new(10.0, 10.0),
-                egui::Sense::hover(),
-            );
-            ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
-            ui.label(egui::RichText::new(text).size(14.5).color(TEXT));
-            if let Some(s) = &self.status {
-                if !s.virtual_node.is_empty() {
-                    ui.add_space(3.0);
-                    ui.label(egui::RichText::new("·").color(FAINT));
-                    ui.add_space(3.0);
-                    ui.label(
-                        egui::RichText::new(&s.virtual_node)
-                            .monospace()
-                            .size(11.0)
-                            .color(FAINT),
-                    );
-                }
-            }
-
-            let connected = self.connected();
-            let console = self.status.as_ref().and_then(|s| s.console);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        connected,
-                        action_button(egui::RichText::new("↺ Reset profile")),
-                    )
-                    .clicked()
-                {
-                    match api::post("reset") {
-                        Ok(()) => self.flash("Profile reset to defaults"),
-                        Err(e) => self.flash(format!("Reset failed: {e}")),
-                    }
-                }
-                ui.add_space(4.0);
-                if ui
-                    .add_enabled(
-                        connected,
-                        action_button(
-                            egui::RichText::new("⚡ Recalibrate now").color(GREEN),
-                        ),
-                    )
-                    .on_hover_text(
-                        "Re-center both sticks at their current rest and relearn full range",
-                    )
-                    .clicked()
-                {
-                    match api::post("recalibrate") {
-                        Ok(()) => {
-                            self.flash("Recalibrated — current rest is the new center")
-                        }
-                        Err(e) => self.flash(format!("Recalibrate failed: {e}")),
-                    }
-                }
-                // Shown when the backend reports console support (Windows),
-                // and on Windows even while the backend is unreachable.
-                if console.is_some() || cfg!(windows) {
-                    let shown = console.unwrap_or(false);
-                    ui.add_space(10.0);
-                    if ui
-                        .add(toggle_button(
-                            if shown { "Hide console" } else { "Show console" },
-                            shown,
-                        ))
-                        .on_hover_text(
-                            "Show or hide the engine's log console window (starts hidden)",
-                        )
-                        .clicked()
-                    {
-                        match api::post("console") {
-                            Ok(()) => self.flash(if shown {
-                                "Console hidden"
-                            } else {
-                                "Console shown"
-                            }),
-                            Err(e) => self.flash(format!("Console toggle failed: {e}")),
-                        }
-                    }
-                }
-            });
-        });
-
-        // Row 2 — dead-sensor fallbacks, grouped by stick so the left
-        // and right sections read at a glance. Hidden on backends that
-        // don't support rescue (all four report None).
-        let connected = self.connected();
-        let rescue_lx = self.status.as_ref().and_then(|s| s.rescue_lx);
-        let rescue_ly = self.status.as_ref().and_then(|s| s.rescue_ly);
-        let rescue_rx = self.status.as_ref().and_then(|s| s.rescue_rx);
-        let rescue_ry = self.status.as_ref().and_then(|s| s.rescue_ry);
-        if [rescue_lx, rescue_ly, rescue_rx, rescue_ry]
-            .iter()
-            .any(|v| v.is_some())
-        {
-            ui.add_space(7.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("D-PAD RESCUE")
-                        .monospace()
-                        .size(10.0)
-                        .color(FAINT),
-                );
-                ui.add_space(6.0);
-
-                ui.label(
-                    egui::RichText::new("LEFT STICK")
-                        .monospace()
-                        .size(10.0)
-                        .color(DIM),
-                );
-                ui.add_space(2.0);
-                if let Some(on) = rescue_lx {
-                    self.rescue_toggle(
-                        ui,
-                        connected,
-                        "X: D-pad",
-                        "rescue-lx",
-                        on,
-                        "Dead left-stick X sensor: D-pad left/right drives full left-stick \
-                         horizontal. Can be on with any other rescue.",
-                        "Left stick X rescue ON — D-pad left/right drives left stick X",
-                        "Left stick X rescue OFF — D-pad is D-pad again",
-                    );
-                }
-                if let Some(on) = rescue_ly {
-                    self.rescue_toggle(
-                        ui,
-                        connected,
-                        "Y: D-pad",
-                        "rescue-ly",
-                        on,
-                        "Dead left-stick Y sensor: D-pad up/down drives full left-stick \
-                         vertical. Can be on with any other rescue.",
-                        "Left stick Y rescue ON — D-pad up/down drives left stick Y",
-                        "Left stick Y rescue OFF — D-pad is D-pad again",
-                    );
-                }
-
-                ui.add_space(6.0);
-                let (sep, _) = ui.allocate_exact_size(
-                    Vec2::new(1.0, 16.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(sep, 0.0, CARD_EDGE);
-                ui.add_space(6.0);
-
-                ui.label(
-                    egui::RichText::new("RIGHT STICK")
-                        .monospace()
-                        .size(10.0)
-                        .color(DIM),
-                );
-                ui.add_space(2.0);
-                if let Some(on) = rescue_rx {
-                    self.rescue_toggle(
-                        ui,
-                        connected,
-                        "X: D-pad",
-                        "rescue-rx",
-                        on,
-                        "Dead right-stick X sensor: D-pad left/right drives full right-stick \
-                         horizontal. Can be on with any other rescue.",
-                        "Right stick X rescue ON — D-pad left/right drives right stick X",
-                        "Right stick X rescue OFF — D-pad is D-pad again",
-                    );
-                }
-                if let Some(on) = rescue_ry {
-                    self.rescue_toggle(
-                        ui,
-                        connected,
-                        "Y: D-pad",
-                        "rescue-ry",
-                        on,
-                        "Dead right-stick Y sensor: D-pad up/down drives full right-stick \
-                         vertical. Can be on with any other rescue.",
-                        "Right stick Y rescue ON — D-pad up/down drives right stick Y",
-                        "Right stick Y rescue OFF — D-pad is D-pad again",
-                    );
-                }
-            });
-        }
-        ui.add_space(7.0);
+    fn rescue_supported(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            s.rescue_lx.is_some()
+                || s.rescue_ly.is_some()
+                || s.rescue_rx.is_some()
+                || s.rescue_ry.is_some()
+        })
     }
 
-    /// One D-pad rescue toggle. Active state is the green fill; the
-    /// tooltip names the broken axis and the flash confirms the change.
-    #[allow(clippy::too_many_arguments)]
-    fn rescue_toggle(
+    fn rescue_active_count(&self) -> usize {
+        self.status.as_ref().map_or(0, |s| {
+            [s.rescue_lx, s.rescue_ly, s.rescue_rx, s.rescue_ry]
+                .iter()
+                .filter(|v| **v == Some(true))
+                .count()
+        })
+    }
+
+    fn header(
         &mut self,
-        ui: &mut egui::Ui,
-        connected: bool,
-        label: &str,
-        cmd: &str,
-        on: bool,
-        tooltip: &str,
-        on_msg: &str,
-        off_msg: &str,
+        ui: &mut Ui,
+        rect: Rect,
+        now: f64,
+        _dt: f32,
+        reduced: bool,
+        fade: f32,
+        settle: f32,
     ) {
-        if ui
-            .add_enabled(connected, toggle_button(label, on))
-            .on_hover_text(tooltip)
-            .clicked()
+        let connected = self.connected();
+        let status_kind = self.view_kind.unwrap_or(ViewKind::Connecting);
+        let device = self
+            .status
+            .as_ref()
+            .map(|s| s.device.clone())
+            .unwrap_or_default();
+        let node = self
+            .status
+            .as_ref()
+            .map(|s| s.virtual_node.clone())
+            .unwrap_or_default();
+        let console_shown = self.status.as_ref().and_then(|s| s.console);
+        let show_console = console_shown.is_some() || cfg!(windows);
+        let rescue_supported = self.rescue_supported();
+        let rescue_count = self.rescue_active_count();
+        let p = ui.painter().clone();
+
+        // ── actions, right-to-left ───────────────────────────────────────
+        let gap = 8.0;
+        let mut x = rect.right();
+        let btn_h = 34.0;
+        let btn_y = rect.center().y - btn_h * 0.5;
+        let mut buttons: Vec<(HeaderAction, Rect, &'static str, Icon, ButtonStyle, bool)> =
+            Vec::new();
+
+        if rescue_supported {
+            let w = 104.0;
+            x -= w;
+            buttons.push((
+                HeaderAction::Rescue,
+                Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(w, btn_h)),
+                "Rescue",
+                Icon::Rescue,
+                ButtonStyle::Ghost,
+                connected,
+            ));
+            x -= gap;
+        }
+        if show_console {
+            let shown = console_shown.unwrap_or(false);
+            let w = 98.0;
+            x -= w;
+            buttons.push((
+                HeaderAction::Console { shown },
+                Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(w, btn_h)),
+                "Console",
+                Icon::Terminal,
+                if shown {
+                    ButtonStyle::ToggleOn
+                } else {
+                    ButtonStyle::Ghost
+                },
+                self.status.is_some() || cfg!(windows),
+            ));
+            x -= gap;
+        }
         {
+            let w = 88.0;
+            x -= w;
+            buttons.push((
+                HeaderAction::Reset,
+                Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(w, btn_h)),
+                "Reset",
+                Icon::Reset,
+                ButtonStyle::Ghost,
+                connected,
+            ));
+            x -= gap;
+        }
+        {
+            let w = 126.0;
+            x -= w;
+            buttons.push((
+                HeaderAction::Recalibrate,
+                Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(w, btn_h)),
+                "Recalibrate",
+                Icon::Recalibrate,
+                ButtonStyle::Primary,
+                connected,
+            ));
+        }
+        let buttons_left = x;
+
+        // ── brand lockup ─────────────────────────────────────────────────
+        let logo_size = 34.0;
+        let logo_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - logo_size * 0.5),
+            Vec2::splat(logo_size),
+        );
+        if let Some(logo) = &self.logo {
+            let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+            p.image(logo.id(), logo_rect, uv, Color32::WHITE);
+        } else {
+            p.rect_filled(logo_rect, 10.0, RAISED);
+            p.rect_stroke(logo_rect, 10.0, Stroke::new(1.0_f32, STROKE));
+        }
+        let word_x = logo_rect.right() + 10.0;
+        let rest_font = font_bold(18.5);
+        let rest_w = p
+            .layout_no_wrap("Rest".to_owned(), rest_font.clone(), TEXT)
+            .size()
+            .x;
+        let word_y = rect.center().y - 13.0;
+        p.text(
+            Pos2::new(word_x, word_y),
+            Align2::LEFT_TOP,
+            "Rest",
+            rest_font,
+            TEXT,
+        );
+        p.text(
+            Pos2::new(word_x + rest_w, word_y),
+            Align2::LEFT_TOP,
+            "Zero",
+            font_bold(18.5),
+            GREEN,
+        );
+        p.text(
+            Pos2::new(word_x + 0.5, word_y + 21.0),
+            Align2::LEFT_TOP,
+            "CALIBRATION DECK",
+            mono_medium(8.0),
+            TEXT_FAINT,
+        );
+        let brand_w = 34.0 + 10.0 + (rest_w + 52.0).max(98.0);
+        let brand_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - 20.0),
+            Vec2::new(brand_w, 40.0),
+        );
+        ui.interact(
+            brand_rect,
+            ui.make_persistent_id("brand-lockup"),
+            Sense::hover(),
+        )
+        .on_hover_text(restzero_core::provenance::version("RestZero"));
+
+        // ── connection pill ──────────────────────────────────────────────
+        let pill_left = brand_rect.right() + 14.0;
+        let pill_right = buttons_left - 12.0;
+        if pill_right - pill_left > 90.0 {
+            let pill = Rect::from_min_max(
+                Pos2::new(pill_left, rect.center().y - 17.0),
+                Pos2::new(pill_right, rect.center().y + 17.0),
+            );
+            let mix = self.conn_mix;
+            let fill = theme::mix(RAISED, Color32::from_rgb(0x12, 0x1B, 0x17), mix);
+            let edge = theme::mix(STROKE, alpha(GREEN, 0.34), mix);
+            p.rect_filled(pill, 17.0, fill);
+            p.rect_stroke(pill, 17.0, Stroke::new(1.0_f32, edge));
+            p.rect_stroke(
+                pill.shrink(1.0),
+                16.0,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(7)),
+            );
+
+            let (dot_col, label) = match status_kind {
+                ViewKind::Connected => (
+                    GREEN,
+                    if device.is_empty() {
+                        "Controller connected".to_string()
+                    } else {
+                        device.clone()
+                    },
+                ),
+                ViewKind::Waiting => (AMBER, "Waiting for controller".to_string()),
+                ViewKind::Offline => (RED, "Engine offline".to_string()),
+                ViewKind::Connecting => (AMBER, "Connecting to engine".to_string()),
+            };
+            let text_a = 0.25 + 0.75 * fade;
+            let cy = pill.center().y + settle;
+            let inner_l = pill.left() + 14.0;
+            let inner_r = pill.right() - 14.0;
+
+            // reserve room for the virtual node when there is space
+            let node_font = mono(9.5);
+            let node_w = if !node.is_empty() && status_kind == ViewKind::Connected {
+                p.layout_no_wrap(node.clone(), node_font.clone(), TEXT_FAINT)
+                    .size()
+                    .x
+            } else {
+                0.0
+            };
+            let node_reserve = if node_w > 0.0 && pill.width() > 250.0 {
+                node_w + 20.0
+            } else {
+                0.0
+            };
+            let label_font = font_medium(12.5);
+            let max_label = (inner_r - inner_l - 16.0 - node_reserve).max(20.0);
+            let label = truncate_to_width(&p, &label, label_font.clone(), max_label);
+            let label_w = p
+                .layout_no_wrap(label.clone(), label_font.clone(), TEXT)
+                .size()
+                .x;
+
+            let pulse = if connected {
+                1.0
+            } else {
+                0.4 + 0.6 * motion::breathe(now as f32, reduced)
+            };
+            let dot_pos = Pos2::new(inner_l + 3.5, cy);
+            if connected {
+                p.circle_filled(dot_pos, 8.0, alpha(GREEN, 0.10 * fade));
+            }
+            p.circle_filled(dot_pos, 3.5, alpha(dot_col, pulse * fade));
+
+            let label_color = theme::mix(
+                TEXT_DIM,
+                TEXT,
+                if connected { 1.0 } else { 0.15 },
+            );
+            p.text(
+                Pos2::new(inner_l + 16.0, cy),
+                Align2::LEFT_CENTER,
+                label,
+                label_font,
+                alpha(label_color, text_a),
+            );
+
+            if node_reserve > 0.0 {
+                let sep_x = inner_l + 16.0 + label_w + 11.0;
+                let node_x = sep_x + 9.0;
+                if node_x + node_w <= inner_r + 1.0 {
+                    p.line_segment(
+                        [
+                            Pos2::new(sep_x, cy - 7.0),
+                            Pos2::new(sep_x, cy + 7.0),
+                        ],
+                        Stroke::new(1.0_f32, alpha(STROKE_STRONG, text_a)),
+                    );
+                    p.text(
+                        Pos2::new(node_x, cy),
+                        Align2::LEFT_CENTER,
+                        node.clone(),
+                        node_font,
+                        alpha(TEXT_FAINT, text_a),
+                    );
+                }
+            }
+        }
+
+        // ── action buttons ───────────────────────────────────────────────
+        let mut actions: Vec<HeaderAction> = Vec::new();
+        for (action, brect, label, icon, style, enabled) in buttons {
+            let id_salt = match action {
+                HeaderAction::Recalibrate => "header-recalibrate",
+                HeaderAction::Reset => "header-reset",
+                HeaderAction::Console { .. } => "header-console",
+                HeaderAction::Rescue => "header-rescue",
+            };
+            let resp = widgets::button(
+                ui, brect, id_salt, label, Some(icon), style, enabled, reduced,
+            );
+            let resp = match action {
+                HeaderAction::Recalibrate => resp.on_hover_text(
+                    "Re-center both sticks at their current rest and relearn full range",
+                ),
+                HeaderAction::Reset => resp.on_hover_text(
+                    "Reset learned centers, trigger rests and calibration profile",
+                ),
+                HeaderAction::Console { shown } => resp.on_hover_text(if shown {
+                    "Hide the engine log console"
+                } else {
+                    "Show the engine log console (starts hidden)"
+                }),
+                HeaderAction::Rescue => resp.on_hover_text(
+                    "D-pad rescue for dead stick sensors",
+                ),
+            };
+            if resp.clicked() {
+                actions.push(action);
+            }
+            if action == HeaderAction::Rescue && enabled && rescue_count > 0 {
+                let badge_c = Pos2::new(brect.right() - 9.0, brect.top() + 8.0);
+                p.circle_filled(badge_c, 7.2, AMBER);
+                p.text(
+                    badge_c,
+                    Align2::CENTER_CENTER,
+                    rescue_count.to_string(),
+                    mono_bold(8.5),
+                    Color32::from_rgb(0x1B, 0x13, 0x08),
+                );
+            }
+        }
+        for action in actions {
+            match action {
+                HeaderAction::Recalibrate => match api::post("recalibrate") {
+                    Ok(()) => {
+                        self.flash("Recalibrated - current rest is the new center");
+                        self.stick_stage.trigger_lock(0, now);
+                        self.stick_stage.trigger_lock(1, now);
+                    }
+                    Err(e) => self.flash(format!("Recalibrate failed: {e}")),
+                },
+                HeaderAction::Reset => match api::post("reset") {
+                    Ok(()) => self.flash("Profile reset to defaults"),
+                    Err(e) => self.flash(format!("Reset failed: {e}")),
+                },
+                HeaderAction::Console { shown } => match api::post("console") {
+                    Ok(()) => self.flash(if shown {
+                        "Console hidden"
+                    } else {
+                        "Console shown"
+                    }),
+                    Err(e) => self.flash(format!("Console toggle failed: {e}")),
+                },
+                HeaderAction::Rescue => {
+                    self.rescue_open = !self.rescue_open;
+                }
+            }
+        }
+    }
+
+    fn rescue_drawer(&mut self, ui: &mut Ui, rect: Rect, connected: bool, reduced: bool) {
+        let p = ui.painter().clone();
+        widgets::panel(&p, rect);
+        let inner = rect.shrink2(Vec2::new(18.0, 0.0));
+        let cy = rect.center().y;
+        p.text(
+            Pos2::new(inner.left(), cy - 9.0),
+            Align2::LEFT_CENTER,
+            "D-PAD RESCUE",
+            mono_medium(10.0),
+            TEXT_FAINT,
+        );
+        p.text(
+            Pos2::new(inner.left(), cy + 9.0),
+            Align2::LEFT_CENTER,
+            "D-pad drives the selected dead sensor axis",
+            font(11.5),
+            TEXT_DIM,
+        );
+
+        let vals = self.status.as_ref().map(|s| {
+            [s.rescue_lx, s.rescue_ly, s.rescue_rx, s.rescue_ry]
+        });
+        let Some(vals) = vals else { return };
+
+        let specs: [(&str, Option<bool>, &str, &str, &str); 4] = [
+            (
+                "Left X",
+                vals[0],
+                "rescue-lx",
+                "Left stick X rescue ON - D-pad left/right drives left stick X",
+                "Left stick X rescue OFF - D-pad is D-pad again",
+            ),
+            (
+                "Left Y",
+                vals[1],
+                "rescue-ly",
+                "Left stick Y rescue ON - D-pad up/down drives left stick Y",
+                "Left stick Y rescue OFF - D-pad is D-pad again",
+            ),
+            (
+                "Right X",
+                vals[2],
+                "rescue-rx",
+                "Right stick X rescue ON - D-pad left/right drives right stick X",
+                "Right stick X rescue OFF - D-pad is D-pad again",
+            ),
+            (
+                "Right Y",
+                vals[3],
+                "rescue-ry",
+                "Right stick Y rescue ON - D-pad up/down drives right stick Y",
+                "Right stick Y rescue OFF - D-pad is D-pad again",
+            ),
+        ];
+
+        let w = 84.0;
+        let h = 30.0;
+        let y = cy - h * 0.5;
+        let x0 = inner.right() - (w * 4.0 + 8.0 + 16.0 + 8.0);
+        let xs = [x0, x0 + w + 8.0, x0 + w * 2.0 + 8.0 + 16.0, x0 + w * 3.0 + 8.0 + 16.0 + 8.0];
+        let mut clicked: Option<(usize, bool)> = None;
+
+        for (i, (label, on_opt, cmd, _, _)) in specs.into_iter().enumerate() {
+            let on = on_opt.unwrap_or(false);
+            let brect = Rect::from_min_size(Pos2::new(xs[i], y), Vec2::new(w, h));
+            let resp = widgets::button(
+                ui,
+                brect,
+                &format!("rescue-toggle-{i}"),
+                label,
+                None,
+                if on {
+                    ButtonStyle::ToggleOn
+                } else {
+                    ButtonStyle::ToggleOff
+                },
+                connected && on_opt.is_some(),
+                reduced,
+            )
+            .on_hover_text(format!(
+                "Dead stick sensor fallback for {label}. {cmd} toggles it."
+            ));
+            if resp.clicked() {
+                clicked = Some((i, on));
+            }
+        }
+
+        if let Some((i, was_on)) = clicked {
+            let (label, _, cmd, on_msg, off_msg) = specs[i];
             match api::post(cmd) {
-                Ok(()) => self.flash(if on { off_msg } else { on_msg }),
+                Ok(()) => self.flash(if was_on { off_msg } else { on_msg }),
                 Err(e) => self.flash(format!("{label} failed: {e}")),
             }
         }
     }
 
-    /// The bento: two columns split from the window rect — sticks and
-    /// triggers on the left, drift graph and input lamps on the right.
-    fn dashboard(&self, ui: &mut egui::Ui, main: Rect) {
-        let Some(s) = &self.status else { return };
-        let p = ui.painter();
-        let gap = 10.0;
-        let left_w = (main.width() - gap) * 0.55;
+    fn dashboard(&mut self, ui: &mut Ui, main: Rect, now: f64, dt: f32, reduced: bool) {
+        let Some(status) = self.status.clone() else { return };
+        let gap = 14.0;
+        let left_w = (main.width() - gap) * 0.57;
         let left = Rect::from_min_size(main.min, Vec2::new(left_w, main.height()));
         let right = Rect::from_min_size(
             Pos2::new(main.left() + left_w + gap, main.top()),
             Vec2::new(main.width() - left_w - gap, main.height()),
         );
-        let v_split = |r: Rect, frac: f32| {
-            let h = (r.height() - gap) * frac;
+
+        let vgap = 14.0;
+        let stage_h = (left.height() - vgap) * 0.63;
+        let stage_r = Rect::from_min_size(left.min, Vec2::new(left.width(), stage_h));
+        let trig_r = Rect::from_min_size(
+            Pos2::new(left.left(), left.top() + stage_h + vgap),
+            Vec2::new(left.width(), (left.height() - stage_h - vgap).max(120.0)),
+        );
+
+        let show_inputs = status.buttons.is_some();
+        let (graph_r, input_r) = if show_inputs {
+            let ih = (main.height() * 0.30).clamp(168.0, 188.0);
+            let gh = (main.height() - vgap - ih).max(160.0);
             (
-                Rect::from_min_size(r.min, Vec2::new(r.width(), h)),
-                Rect::from_min_size(
-                    Pos2::new(r.left(), r.top() + h + gap),
-                    Vec2::new(r.width(), r.height() - h - gap),
-                ),
+                Rect::from_min_size(right.min, Vec2::new(right.width(), gh)),
+                Some(Rect::from_min_size(
+                    Pos2::new(right.left(), right.top() + gh + vgap),
+                    Vec2::new(right.width(), ih),
+                )),
             )
-        };
-        let (sticks_r, trig_r) = v_split(left, 0.62);
-        let show_buttons = s.buttons.is_some();
-        let (graph_r, btn_r) = if show_buttons {
-            v_split(right, 0.66)
         } else {
-            (right, right)
+            (right, None)
         };
 
-        // STICKS
-        let dz = if (s.left.deadzone - s.right.deadzone).abs() > 1e-6 {
-            format!("dz {:.2} / {:.2}", s.left.deadzone, s.right.deadzone)
-        } else {
-            format!("dz {:.2}", s.left.deadzone)
-        };
-        let content = card(p, sticks_r, "STICKS", Some((&dz, FAINT)));
-        Self::draw_sticks(p, content, s);
-
-        // TRIGGERS
-        let content = card(p, trig_r, "TRIGGERS", None);
-        Self::draw_triggers(p, content, s);
-
-        // DRIFT
-        let content = card(p, graph_r, "DRIFT · SOLID OUT / DASHED RAW", None);
-        Self::draw_legend(p, content);
-        self.draw_graph(p, content);
-
-        // INPUTS
-        if show_buttons {
-            let bits = s.buttons.unwrap_or(0);
-            let n = bits.count_ones();
-            let (cnt, col) = if n > 0 {
-                (format!("{n} DOWN"), GREEN)
-            } else {
-                ("IDLE".to_string(), FAINT)
-            };
-            let content = card(p, btn_r, "INPUTS", Some((&cnt, col)));
-            Self::draw_buttons(p, content, bits);
+        self.stick_stage
+            .draw(ui, stage_r, &status, now, dt, reduced);
+        self.triggers.draw(ui, trig_r, &status, now, dt, reduced);
+        self.history_panel.draw(
+            ui,
+            graph_r,
+            &self.history,
+            self.total_samples,
+            &mut self.show_l,
+            &mut self.show_r,
+            &self.markers,
+            now,
+            dt,
+            reduced,
+        );
+        if let Some(ir) = input_r {
+            self.inputs
+                .draw(ui, ir, status.buttons.unwrap_or(0), dt, reduced);
         }
     }
 
-    /// Two stick scopes: outer ring = range edge, dashed ring =
-    /// deadzone, ghost dot = raw, solid dot = corrected output.
-    fn draw_sticks(p: &egui::Painter, r: Rect, s: &Status) {
-        let gutter = 14.0;
-        let col_w = (r.width() - gutter) / 2.0;
-        let cap_h = 40.0;
-        let circle = col_w.min(r.height() - cap_h).clamp(72.0, 360.0);
-        let block = circle + cap_h;
-        let top = r.top() + ((r.height() - block) * 0.5).max(0.0);
-        for (i, (label, stick)) in [("LEFT", &s.left), ("RIGHT", &s.right)]
-            .into_iter()
-            .enumerate()
-        {
-            let col_l = r.left() + i as f32 * (col_w + gutter);
-            stick_circle(
-                p,
-                Pos2::new(col_l + col_w / 2.0, top + circle / 2.0),
-                circle / 2.0 - 2.0,
-                stick,
-            );
-            let cap = top + circle + 6.0;
-            p.text(
-                Pos2::new(col_l, cap),
-                egui::Align2::LEFT_TOP,
-                label,
-                FontId::proportional(13.0),
-                TEXT,
-            );
-            p.text(
-                Pos2::new(col_l + col_w, cap),
-                egui::Align2::RIGHT_TOP,
-                format!("out ({:+.3}, {:+.3})", stick.out[0], stick.out[1]),
-                FontId::monospace(11.5),
-                GREEN,
-            );
-            p.text(
-                Pos2::new(col_l, cap + 17.0),
-                egui::Align2::LEFT_TOP,
-                format!("raw ({:+.3}, {:+.3})", stick.raw[0], stick.raw[1]),
-                FontId::monospace(11.0),
-                FAINT,
-            );
-        }
-    }
-}
+    fn footer(&mut self, ui: &mut Ui, rect: Rect, reduced: bool) {
+        let p = ui.painter().clone();
+        let cy = rect.center().y;
+        let left = match &self.status {
+            Some(s) => format!("{} frames   up {}s", s.frames, s.uptime_sec),
+            None => "polling 127.0.0.1:8477 ...".to_string(),
+        };
+        let left_font = mono(9.5);
+        let left_w = p
+            .layout_no_wrap(left.clone(), left_font.clone(), TEXT_FAINT)
+            .size()
+            .x;
+        p.text(
+            Pos2::new(rect.left(), cy),
+            Align2::LEFT_CENTER,
+            left,
+            left_font,
+            TEXT_FAINT,
+        );
 
-impl App {
-    /// LT/RT gauges: ghost bar = raw pull, solid = corrected output,
-    /// orange tick = learned rest position (where drift used to sit).
-    fn draw_triggers(p: &egui::Painter, r: Rect, s: &Status) {
-        let row_h = r.height() / 2.0;
-        let block_h = 58.0;
-        for i in 0..2 {
-            let name = if i == 0 { "LT" } else { "RT" };
-            let raw = s.triggers.raw[i].clamp(0.0, 1.0);
-            let out = s.triggers.out[i].clamp(0.0, 1.0);
-            let rest = s.triggers.rest[i];
-            let top =
-                r.top() + i as f32 * row_h + ((row_h - block_h) * 0.5).max(0.0);
-            p.text(
-                Pos2::new(r.left(), top),
-                egui::Align2::LEFT_TOP,
-                name,
-                FontId::proportional(13.0),
-                TEXT,
-            );
-            p.text(
-                Pos2::new(r.right(), top),
-                egui::Align2::RIGHT_TOP,
-                format!("{out:.0}%"),
-                FontId::monospace(13.0),
-                GREEN,
-            );
-            let bar = Rect::from_min_size(
-                Pos2::new(r.left(), top + 19.0),
-                Vec2::new(r.width(), 22.0),
-            );
-            p.rect_filled(bar, 5.0, INSET);
-            p.rect_filled(
-                Rect::from_min_size(
-                    bar.min,
-                    Vec2::new(bar.width() * raw as f32, bar.height()),
-                ),
-                5.0,
-                Color32::from_gray(64),
-            );
-            p.rect_filled(
-                Rect::from_min_size(
-                    bar.min,
-                    Vec2::new(bar.width() * out as f32, bar.height()),
-                ),
-                5.0,
-                GREEN,
-            );
-            // hairline track so an empty bar is still visible
-            p.rect_stroke(bar, 5.0, (1.0, CARD_EDGE));
-            if rest > 0.0 {
-                let x = bar.left() + bar.width() * rest as f32;
-                p.line_segment(
-                    [Pos2::new(x, bar.top()), Pos2::new(x, bar.bottom())],
-                    (1.2, ORANGE),
+        let credit = restzero_core::provenance::credit();
+        let credit_font = mono(9.5);
+        let credit_x = rect.left() + left_w + 14.0;
+        let credit_w = p
+            .layout_no_wrap(credit.clone(), credit_font.clone(), TEXT_FAINT)
+            .size()
+            .x;
+        p.text(
+            Pos2::new(credit_x, cy),
+            Align2::LEFT_CENTER,
+            credit,
+            credit_font,
+            TEXT_FAINT,
+        );
+        let credit_rect = Rect::from_min_size(
+            Pos2::new(credit_x, cy - 8.0),
+            Vec2::new(credit_w, 16.0),
+        );
+        ui.interact(
+            credit_rect,
+            ui.make_persistent_id("footer-credit"),
+            Sense::hover(),
+        )
+        .on_hover_text(restzero_core::provenance::version("RestZero"));
+
+        // Reduced-motion toggle chip on the right.
+        let chip_label = "REDUCED MOTION";
+        let chip_font = mono_medium(9.5);
+        let chip_text_w = p
+            .layout_no_wrap(chip_label.to_owned(), chip_font, TEXT)
+            .size()
+            .x;
+        let chip_w = chip_text_w + 20.0;
+        let chip_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - chip_w, cy - 11.0),
+            Vec2::new(chip_w, 22.0),
+        );
+        let chip_resp = widgets::chip(
+            ui,
+            chip_rect,
+            "reduced-motion",
+            chip_label,
+            reduced,
+            None,
+            reduced,
+        )
+        .on_hover_text("Reduce motion: remove ripples, breathing and sliding (or set RESTZERO_REDUCED_MOTION=1)");
+        let toggled = chip_resp.clicked();
+
+        // Flash notice to the left of the chip.
+        if let Some((msg, until)) = &self.notice {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let alpha_mul = (remaining.as_secs_f32() / 0.35).clamp(0.0, 1.0);
+                let color = if msg.to_lowercase().contains("fail") {
+                    RED
+                } else {
+                    GREEN
+                };
+                let font = font_medium(11.0);
+                let max_w = (chip_rect.left() - 18.0 - (credit_x + credit_w + 12.0)).max(60.0);
+                let text = truncate_to_width(&p, msg, font.clone(), max_w);
+                let w = p
+                    .layout_no_wrap(text.clone(), font.clone(), color)
+                    .size()
+                    .x;
+                p.text(
+                    Pos2::new(chip_rect.left() - 16.0, cy),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    font,
+                    alpha(color, alpha_mul),
                 );
-            }
-            p.text(
-                Pos2::new(r.left(), top + 45.0),
-                egui::Align2::LEFT_TOP,
-                format!("raw {raw:.0}%   rest {rest:.0}%"),
-                FontId::monospace(11.0),
-                FAINT,
-            );
-        }
-    }
-
-    /// Legend swatches pinned to the right of the DRIFT card title.
-    fn draw_legend(p: &egui::Painter, r: Rect) {
-        let ty = r.top() - 19.0;
-        let right = r.right();
-        p.text(
-            Pos2::new(right, ty),
-            egui::Align2::RIGHT_TOP,
-            "R",
-            FontId::monospace(11.0),
-            GREEN,
-        );
-        p.line_segment(
-            [Pos2::new(right - 13.0, ty + 6.0), Pos2::new(right - 19.0, ty + 6.0)],
-            (1.6, GREEN),
-        );
-        p.text(
-            Pos2::new(right - 25.0, ty),
-            egui::Align2::RIGHT_TOP,
-            "L",
-            FontId::monospace(11.0),
-            BLUE,
-        );
-        p.line_segment(
-            [Pos2::new(right - 38.0, ty + 6.0), Pos2::new(right - 44.0, ty + 6.0)],
-            (1.6, BLUE),
-        );
-    }
-
-    /// 60 s of corrected (solid) over raw (dashed), two lanes: top = X
-    /// (left/right), bottom = Y (up/down). Flat solid lines = drift is
-    /// being fixed; wobbling dashed = the raw sensor. Blue = left stick,
-    /// green = right stick.
-    fn draw_graph(&self, p: &egui::Painter, r: Rect) {
-        p.rect_filled(r, 6.0, INSET);
-        p.rect_stroke(r, 6.0, (1.0, CARD_EDGE));
-        let inner = r.shrink(6.0);
-        if self.history.is_empty() {
-            p.text(
-                inner.center(),
-                egui::Align2::CENTER_CENTER,
-                "waiting for data…",
-                FontId::proportional(12.0),
-                FAINT,
-            );
-            return;
-        }
-        let gap = 6.0;
-        let lane_h = ((inner.height() - gap) * 0.5).max(10.0);
-        let lanes = [
-            (
-                Rect::from_min_size(inner.min, Vec2::new(inner.width(), lane_h)),
-                "X L/R",
-                0usize,
-            ),
-            (
-                Rect::from_min_size(
-                    Pos2::new(inner.left(), inner.top() + lane_h + gap),
-                    Vec2::new(inner.width(), (inner.height() - lane_h - gap).max(0.0)),
-                ),
-                "Y U/D",
-                4usize,
-            ),
-        ];
-        for (lane, label, base) in lanes {
-            let mid = lane.center().y;
-            let half = (lane.height() * 0.5 - 1.0).max(1.0);
-            let plot = Rect::from_min_max(
-                Pos2::new(lane.left() + 38.0, lane.top()),
-                lane.max,
-            );
-            for frac in [-0.5f32, 0.0, 0.5] {
-                let y = mid - frac * half;
-                let line = [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)];
-                if frac == 0.0 {
-                    p.line_segment(line, (1.0, Color32::from_gray(70)));
-                } else {
-                    p.extend(Shape::dashed_line(
-                        &line,
-                        (1.0, Color32::from_gray(40)),
-                        4.0,
-                        5.0,
-                    ));
-                }
-            }
-            p.text(
-                Pos2::new(lane.left() + 4.0, mid),
-                egui::Align2::LEFT_CENTER,
-                label,
-                FontId::monospace(10.0),
-                DIM,
-            );
-            let x_at = |i: usize| {
-                plot.left() + plot.width() * i as f32 / (HISTORY - 1) as f32
-            };
-            let y_at = |v: f32| mid - v * half;
-            // pass 0 = raw (dashed, dimmed), pass 1 = corrected (solid)
-            for pass in 0..2u32 {
-                for series in 0..2usize {
-                    let color = if series == 0 { BLUE } else { GREEN };
-                    let idx = base + if pass == 0 { 2 + series } else { series };
-                    let pts: Vec<Pos2> = self
-                        .history
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| Pos2::new(x_at(i), y_at(s[idx] as f32)))
-                        .collect();
-                    if pts.len() < 2 {
-                        continue;
-                    }
-                    if pass == 0 {
-                        p.extend(Shape::dashed_line(
-                            &pts,
-                            (1.2, color.linear_multiply(0.5)),
-                            5.0,
-                            4.0,
-                        ));
-                    } else {
-                        let last = pts[pts.len() - 1];
-                        p.add(Shape::line(pts, (1.8, color)));
-                        p.circle_filled(last, 3.0, color);
-                    }
-                }
+                let _ = w;
             }
         }
-        p.text(
-            Pos2::new(inner.left() + 42.0, inner.bottom() - 1.0),
-            egui::Align2::LEFT_BOTTOM,
-            "60s",
-            FontId::monospace(10.0),
-            FAINT,
-        );
-        p.text(
-            Pos2::new(inner.right() - 4.0, inner.bottom() - 1.0),
-            egui::Align2::RIGHT_BOTTOM,
-            "now",
-            FontId::monospace(10.0),
-            FAINT,
-        );
-    }
 
-    /// 7 x 2 lamp grid, centered: lights the moment the engine sees a
-    /// press (the engine latches taps ~250 ms so none can be missed).
-    fn draw_buttons(p: &egui::Painter, r: Rect, bits: u32) {
-        let gap = 5.0;
-        let h = 26.0;
-        let rows: [&[(&str, u32)]; 2] = [&BUTTONS[..7], &BUTTONS[7..]];
-        let row_w = |row: &[(&str, u32)]| {
-            row.iter().map(|(l, _)| lamp_w(l)).sum::<f32>()
-                + gap * (row.len() as f32 - 1.0)
-        };
-        let grid_h = h * 2.0 + 6.0;
-        let mut y = r.top() + ((r.height() - grid_h) * 0.5).max(0.0);
-        for row in rows {
-            let mut x = r.left() + ((r.width() - row_w(row)) * 0.5).max(0.0);
-            for (label, mask) in row.iter().copied() {
-                let on = bits & mask != 0;
-                let rect =
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(lamp_w(label), h));
-                p.rect_filled(rect, 5.0, if on { GREEN } else { LAMP_OFF });
-                let fg = if on { Color32::BLACK } else { LAMP_OFF_TXT };
-                if let Some(dir) = arrow_dir(label) {
-                    // d-pad arrows are painted triangles — the arrow
-                    // glyphs are missing from egui's bundled fonts.
-                    paint_arrow(p, rect.center(), dir, fg);
-                } else {
-                    p.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(12.0),
-                        fg,
-                    );
-                }
-                x += lamp_w(label) + gap;
-            }
-            y += h + 6.0;
+        if toggled {
+            self.reduced = !self.reduced;
+            motion::save_reduced_motion(self.reduced);
+            self.flash(if self.reduced {
+                "Reduced motion enabled"
+            } else {
+                "Full motion enabled"
+            });
         }
     }
 }
 
-impl App {
-    /// Frames/uptime left, flash message right (same row — no extra
-    /// height is ever reserved for it).
-    fn footer(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let left = match &self.status {
-                Some(s) => format!("{} frames · up {}s", s.frames, s.uptime_sec),
-                None => "polling 127.0.0.1:8477 …".to_string(),
-            };
-            ui.label(egui::RichText::new(left).monospace().color(FAINT));
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(restzero_core::provenance::credit())
-                    .monospace()
-                    .size(9.5)
-                    .color(FAINT),
-            )
-            .on_hover_text(restzero_core::provenance::version("RestZero"));
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if let Some((msg, until)) = &self.notice {
-                        if *until > Instant::now() {
-                            let color = if msg.to_lowercase().contains("fail") {
-                                ORANGE
-                            } else {
-                                GREEN
-                            };
-                            ui.colored_label(color, msg);
-                        }
-                    }
-                },
-            );
-        });
-    }
-
-    /// Empty states, centered in the main rect. Two genuinely
-    /// different conditions — never conflate them: the backend
-    /// answered but has no controller, vs. no backend at all.
-    fn disconnected(&self, ui: &egui::Ui, rect: Rect) {
-        let p = ui.painter();
-        // (text, kind): 0 = heading, 1 = body, 2 = hint, 3 = command
-        let mut lines: Vec<(&str, u8)> = Vec::new();
-        match &self.status {
-            Some(_) => {
-                lines.push(("Controller not detected", 0));
-                lines.push(("The fix engine is running — the controller appears", 1));
-                lines.push(("here within a second of it connecting.", 1));
-                #[cfg(windows)]
-                {
-                    lines.push(("", 2));
-                    lines.push(("Power it on: Settings → Bluetooth → Add device.", 2));
-                    lines.push((
-                        "If it's connected to your phone, disconnect it there first —",
-                        2,
-                    ));
-                    lines.push((
-                        "a Bluetooth controller talks to only one device at a time.",
-                        2,
-                    ));
-                    lines.push(("Or just plug it in via USB.", 2));
-                }
-                #[cfg(not(windows))]
-                {
-                    lines.push(("", 2));
-                    lines.push(("Power on the controller (or plug it in via USB).", 2));
-                }
-            }
-            None => {
-                lines.push(("Backend not reachable", 0));
-                #[cfg(windows)]
-                {
-                    lines.push(("The fix engine isn't responding — click Show", 1));
-                    lines.push(("console to check its log, or run restzero.exe again.", 1));
-                    lines.push(("", 2));
-                    lines.push(("Closing the console stops the engine — reopen", 2));
-                    lines.push(("restzero.exe to bring everything back.", 2));
-                }
-                #[cfg(not(windows))]
-                {
-                    lines.push((
-                        "Start the daemon, then this window reconnects by itself:",
-                        1,
-                    ));
-                    lines.push(("", 2));
-                    lines.push(("sudo ./scripts/start.sh", 3));
-                }
-            }
-        }
-        let line_h = |kind: u8| match kind {
-            0 => 26.0,
-            1 => 19.0,
-            _ => 17.0,
-        };
-        let total: f32 = lines
-            .iter()
-            .map(|(t, k)| if t.is_empty() { 8.0 } else { line_h(*k) })
-            .sum();
-        let mut y = rect.center().y - total / 2.0;
-        for (text, kind) in lines {
-            if text.is_empty() {
-                y += 8.0;
-                continue;
-            }
-            let (font, color) = match kind {
-                0 => (FontId::proportional(17.0), TEXT),
-                1 => (FontId::proportional(13.0), Color32::from_gray(190)),
-                2 => (FontId::proportional(12.0), Color32::from_gray(140)),
-                _ => (FontId::monospace(12.0), DIM),
-            };
-            p.text(
-                Pos2::new(rect.center().x, y),
-                egui::Align2::CENTER_TOP,
-                text,
-                font,
-                color,
-            );
-            y += line_h(kind);
-        }
-    }
-}
-
-/// Consistent-height toggle button; active toggles use the green state fill.
-fn toggle_button(label: &str, on: bool) -> egui::Button<'static> {
-    let text = egui::RichText::new(label).color(if on { Color32::BLACK } else { TEXT });
-    egui::Button::new(text)
-        .fill(if on { GREEN } else { LAMP_OFF })
-        .stroke(egui::Stroke::new(1.0_f32, if on { GREEN } else { CARD_EDGE }))
-        .min_size(Vec2::new(0.0, 26.0))
-}
-
-/// Consistent-height action button (keeps default hover/disabled visuals).
-fn action_button(label: egui::RichText) -> egui::Button<'static> {
-    egui::Button::new(label).min_size(Vec2::new(0.0, 26.0))
-}
-
-/// Paint a bento card (fill + hairline + monospace title) and return
-/// the content rectangle below the title.
-fn card(
+/// Truncate text to fit `max_w` using an ASCII ellipsis (no glyph tofu).
+fn truncate_to_width(
     p: &egui::Painter,
-    rect: Rect,
-    title: &str,
-    right: Option<(&str, Color32)>,
-) -> Rect {
-    p.rect_filled(rect, 10.0, CARD);
-    p.rect_stroke(rect, 10.0, (1.0, CARD_EDGE));
-    let inner = rect.shrink(12.0);
-    p.text(
-        Pos2::new(inner.left(), inner.top()),
-        egui::Align2::LEFT_TOP,
-        title,
-        FontId::monospace(11.0),
-        DIM,
-    );
-    if let Some((txt, color)) = right {
-        p.text(
-            Pos2::new(inner.right(), inner.top()),
-            egui::Align2::RIGHT_TOP,
-            txt,
-            FontId::monospace(11.0),
-            color,
-        );
+    text: &str,
+    font: FontId,
+    max_w: f32,
+) -> String {
+    if p.layout_no_wrap(text.to_owned(), font.clone(), TEXT)
+        .size()
+        .x
+        <= max_w
+    {
+        return text.to_owned();
     }
-    Rect::from_min_max(
-        Pos2::new(inner.left(), inner.top() + 19.0),
-        inner.max,
-    )
-}
-
-/// One stick scope: dashed deadzone ring, crosshair, learned-center
-/// marker (orange), ghost = raw input, solid = corrected output.
-fn stick_circle(p: &egui::Painter, center: Pos2, radius: f32, s: &api::Stick) {
-    let r = radius;
-    p.circle_filled(center, r, INSET);
-    p.circle_stroke(center, r, (1.2, Color32::from_gray(64)));
-    // edge ticks N/E/S/W
-    for d in [
-        Vec2::new(0.0, -1.0),
-        Vec2::new(1.0, 0.0),
-        Vec2::new(0.0, 1.0),
-        Vec2::new(-1.0, 0.0),
-    ] {
-        p.line_segment(
-            [center + d * (r - 1.0), center + d * (r - 6.0)],
-            (1.2, Color32::from_gray(88)),
-        );
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str("...");
+        if p.layout_no_wrap(candidate, font.clone(), TEXT)
+            .size()
+            .x
+            <= max_w
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    // deadzone ring (radius in the same [-1,1] space)
-    let dzr = (s.deadzone as f32 * r).max(2.0);
-    let mut ring: Vec<Pos2> = (0..48)
-        .map(|i| {
-            let a = i as f32 / 48.0 * std::f32::consts::TAU;
-            center + Vec2::new(a.cos(), a.sin()) * dzr
-        })
-        .collect();
-    ring.push(ring[0]);
-    p.extend(Shape::dashed_line(
-        &ring,
-        (1.0, Color32::from_gray(100)),
-        5.0,
-        4.0,
-    ));
-    // crosshair
-    let arm = 6.0;
-    p.line_segment(
-        [center - Vec2::new(arm, 0.0), center + Vec2::new(arm, 0.0)],
-        (1.0, Color32::from_gray(150)),
-    );
-    p.line_segment(
-        [center - Vec2::new(0.0, arm), center + Vec2::new(0.0, arm)],
-        (1.0, Color32::from_gray(150)),
-    );
-    // learned center (auto-calibration's rest) — off the crosshair
-    // means there was drift and it was corrected
-    if s.center[0].abs() > 1e-4 || s.center[1].abs() > 1e-4 {
-        p.circle_stroke(
-            center + Vec2::new(s.center[0] as f32, -(s.center[1] as f32)) * r,
-            3.0,
-            (1.5, ORANGE),
-        );
-    }
-    let to_px = |v: [f64; 2]| center + Vec2::new(v[0] as f32, -(v[1] as f32)) * r;
-    p.circle_filled(to_px(s.raw), 5.0, Color32::from_white_alpha(70));
-    p.circle_filled(to_px(s.out), 6.5, GREEN);
-}
-
-/// Direction for the four d-pad lamps (painted as triangles, not text).
-fn arrow_dir(label: &str) -> Option<Vec2> {
-    match label {
-        "↑" => Some(Vec2::new(0.0, -1.0)),
-        "↓" => Some(Vec2::new(0.0, 1.0)),
-        "←" => Some(Vec2::new(-1.0, 0.0)),
-        "→" => Some(Vec2::new(1.0, 0.0)),
-        _ => None,
-    }
-}
-
-/// Small filled triangle pointing along `dir`, centered on `c`.
-fn paint_arrow(p: &egui::Painter, c: Pos2, dir: Vec2, color: Color32) {
-    let tip = c + dir * 5.0;
-    let base = c - dir * 3.5;
-    let perp = Vec2::new(-dir.y, dir.x);
-    p.add(Shape::convex_polygon(
-        vec![tip, base + perp * 4.5, base - perp * 4.5],
-        color,
-        egui::Stroke::NONE,
-    ));
-}
-
-/// Lamp widths: face/dpad single-glyph, Start/Back wide.
-fn lamp_w(label: &str) -> f32 {
-    match label {
-        "Start" | "Back" => 46.0,
-        "L3" | "R3" => 32.0,
-        "LB" | "RB" => 34.0,
-        _ => 26.0,
+    if lo == 0 {
+        String::new()
+    } else {
+        let mut out: String = chars[..lo].iter().collect();
+        out.push_str("...");
+        out
     }
 }

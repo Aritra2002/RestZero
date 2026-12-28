@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use restzero_core::{
     device_key, profile as profile_store, throw, AutoConfig, AutoEvent, AutoSampler, AxisRange,
-    Deadzone, Profile, RestConfig, StickCal, StickProfile, TriggerCal, TriggerGuard,
+    Deadzone, HeldGate, Profile, RestConfig, StickCal, StickProfile, TriggerCal, TriggerGuard,
 };
 use evdev::{
     AbsoluteAxisType, Device, EventType, InputEvent, InputEventKind, Key, Synchronization,
@@ -189,6 +189,9 @@ pub struct Pump {
     /// Glitch filter per trigger: bridges transient dropouts and smooths
     /// jitter from a worn trigger pot / flaky link.
     trig_guard: [TriggerGuard; 2],
+    /// Debounce for "trigger held" gating so a one-frame sensor spike does
+    /// not reset the stick rest hold.
+    trig_held: [HeldGate; 2],
     /// Latest raw trigger values in device units (for seeding/Stats).
     trig_units: [i32; 2],
     pressed: HashSet<Key>,
@@ -317,6 +320,7 @@ impl Pump {
             trig_cal,
             trig_throw,
             trig_guard,
+            trig_held: [HeldGate::new(), HeldGate::new()],
             trig_units,
             pressed,
             hat_x,
@@ -352,9 +356,15 @@ impl Pump {
         self.start.elapsed().as_millis() as u64
     }
 
-    fn buttons_held(&self) -> bool {
-        !self.pressed.is_empty()
-            || (0..2).any(|i| trigger_held(&self.trig_cal[i], &self.trig_guard[i]))
+    fn buttons_held(&mut self, now_ms: u64) -> bool {
+        let mut trig = false;
+        for i in 0..2 {
+            let pulled = trigger_held(&self.trig_cal[i], &self.trig_guard[i]);
+            if self.trig_held[i].update(now_ms, pulled) {
+                trig = true;
+            }
+        }
+        !self.pressed.is_empty() || trig
     }
 
     /// One D-pad axis from hat and key state: negative only → −1,
@@ -777,7 +787,7 @@ impl Pump {
         }
         // Compute after trigger correction so a trigger resting near zero
         // (including drift now calibrated away) does not block sticks.
-        let buttons = self.buttons_held();
+        let buttons = self.buttons_held(now);
         // Learn the full-scale throw (stick short throws included) from the
         // RE-CENTERED position here — once per tick, including idle polls
         // when a stick is held still and emits no new events. That lets
@@ -870,6 +880,7 @@ impl Pump {
         self.right.throw.clear();
         self.trig_cal = [TriggerCal::new(0.0), TriggerCal::new(0.0)];
         self.trig_throw = [throw::TriggerThrow::new(0.0), throw::TriggerThrow::new(0.0)];
+        self.trig_held = [HeldGate::new(), HeldGate::new()];
 
         self.rescue_dirty = true;
         self.save_profile();

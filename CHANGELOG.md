@@ -14,6 +14,52 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-28
+
+### Added
+
+- Calibration Deck dashboard overhaul: new Calibration Deck shell (default
+  1120×720, resizable down to 960×640) with embedded Space Grotesk and
+  JetBrains Mono typefaces and their OFL license texts, the approved dark
+  chassis/panel palette, layered panel/inset surfaces, and a consistent
+  vector icon set.
+- Hero Stick Stage with large scopes, deadzone ring, amber cardinal ticks,
+  raw hollow dot, solid corrected output dot, dashed correction tether,
+  learned-centre ring, `Centered`/`Correcting` state pill, and lock ripple
+  animation when the learned centre updates.
+- Precision trigger faders with 0/25/50/75/100 ticks, ghost raw fill, green
+  output fill, amber rest notch and delta label, smooth interpolation and a
+  settle flash when the rest point moves.
+- Larger drift history graph with separate X/Y lanes, hysteresis auto-scale
+  (animated ±0.25 → ±0.50 → ±1.00), solid corrected and dashed raw traces,
+  L/R series toggles, recenter event markers, and live playhead dots.
+- Schematic controller inputs panel (face diamond, D-pad cross, LB/RB,
+  Back/Start, L3/R3) with press/release animation, shown when the backend
+  reports button state.
+- Standby experience with a rotating brand-ring radar sweep, distinct
+  controller-missing and engine-offline copy, a copyable start-command chip,
+  and a startup grace period.
+- Header connection pill, collapsible Rescue drawer with active-rescue count,
+  animated buttons/chips with hover/press/focus states, startup fade/rise,
+  and connection crossfade.
+- Reduced-motion setting (persisted via the footer toggle) and
+  `RESTZERO_REDUCED_MOTION=1` environment override, removing ripples,
+  scaling, breathing and sliding while preserving brief opacity and state
+  feedback.
+- Regression coverage for the Calibration Deck motion primitives, history
+  auto-scaling/hysteresis, and automatic calibration reliability.
+
+### Fixed
+
+- Automatic stick recalibration no longer stops working intermittently and
+  requires a manual “Recalibrate now” click. Noisy trigger drift near the
+  rest cap now settles with candidate filtering, rest detection tolerates a
+  single-sample spike using a median-of-three glitch filter, the held gate is
+  debounced, jump-rejected proposals are retained across motion/button
+  interruptions with a TTL, and the Windows pipeline samples the current
+  frame before correction. Drift in any direction (including diagonal) and
+  drift clearing or changing are continuously re-learned.
+
 ## [1.0.0] - 2026-12-26
 
 ### Added

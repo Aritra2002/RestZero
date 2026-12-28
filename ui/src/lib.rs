@@ -2,11 +2,16 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-a8ff8d761d05307b
 
-//! RestZero UI library — the egui dashboard, embeddable in the one-file
-//! Windows app (`restzero.exe`) as well as built standalone (`restzero-ui`).
+//! RestZero UI library — the egui Calibration Deck dashboard, embeddable in
+//! the one-file Windows app (`restzero.exe`) as well as built standalone
+//! (`restzero-ui`).
 
 pub mod api;
 pub mod app;
+pub mod icons;
+pub mod motion;
+pub mod theme;
+pub mod widgets;
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -29,10 +34,8 @@ pub fn run_dashboard() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(app::WINDOW)
-            // Fixed layout: the dashboard computes every rectangle from
-            // the window size, so manual resizing is disabled — the
-            // maximize button still works and the layout just grows.
-            .with_resizable(false)
+            .with_min_inner_size(app::MIN_WINDOW)
+            .with_resizable(true)
             .with_maximize_button(true)
             .with_icon(Arc::new(icon))
             .with_title(title),
@@ -41,7 +44,12 @@ pub fn run_dashboard() -> eframe::Result<()> {
     eframe::run_native(
         "RestZero",
         options,
-        Box::new(|_cc| Ok(Box::new(app::App::new(rx)))),
+        Box::new(|cc| {
+            // Font definitions take effect on the next pass; install them
+            // before the first frame so named families are always bound.
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(rx)))
+        }),
     )
 }
 

@@ -117,9 +117,18 @@ pub struct AutoSampler {
     center: (f64, f64),
     /// Timestamp of last committed update.
     last_update_ms: Option<u64>,
-    /// Previous jump-rejected proposal, for persistence detection.
-    pending: Option<(f64, f64)>,
+    /// Previous jump-rejected proposal and when it was first proposed, for
+    /// persistence detection. A rejected proposal survives motion/button
+    /// interruptions so a noisy controller that is briefly handled between
+    /// windows can still confirm a large drift; it expires after
+    /// [`PENDING_TTL_MS`] so a long-forgotten bump cannot be mistaken for a
+    /// later drift.
+    pending: Option<(f64, f64, u64)>,
 }
+
+/// How long a jump-rejected proposal remains eligible for persistence
+/// confirmation (milliseconds).
+const PENDING_TTL_MS: u64 = 30_000;
 
 impl AutoSampler {
     pub fn new(cfg: AutoConfig, rest_cfg: RestConfig) -> Self {
@@ -154,10 +163,16 @@ impl AutoSampler {
             Phase::Tracking => {
                 let at_rest = self.rest.update(now_ms, raw, buttons);
                 if !at_rest {
-                    // Any real motion/button press invalidates a pending
-                    // jump persistence confirmation: drift must be observed
-                    // anew after the controller is left alone again.
-                    self.pending = None;
+                    // Motion/buttons abort the current window, but keep a
+                    // recent jump proposal alive: a real drifting stick can
+                    // be briefly handled between sampling windows and must
+                    // still be confirmed instead of restarting forever.
+                    if self
+                        .pending
+                        .is_some_and(|(_, _, at)| now_ms.saturating_sub(at) > PENDING_TTL_MS)
+                    {
+                        self.pending = None;
+                    }
                     return Event::Idle;
                 }
                 if let Some(t) = self.last_update_ms {
@@ -178,7 +193,12 @@ impl AutoSampler {
                 if !at_rest {
                     self.phase = Phase::Tracking;
                     self.buf.clear();
-                    self.pending = None;
+                    if self
+                        .pending
+                        .is_some_and(|(_, _, at)| now_ms.saturating_sub(at) > PENDING_TTL_MS)
+                    {
+                        self.pending = None;
+                    }
                     return Event::Interrupted;
                 }
                 self.buf.push(raw);
@@ -218,14 +238,16 @@ impl AutoSampler {
             || (proposed.1 - cy).abs() > self.cfg.jump_max;
 
         if jumped {
-            // Persistence: if the previous rejection proposed ≈ the same
-            // value, this is real (slow) drift, not a momentary bump.
-            let persisted = self.pending.is_some_and(|(px, py)| {
-                (px - proposed.0).abs() <= self.cfg.jump_max
+            // Persistence: if the previous rejection (within the TTL)
+            // proposed ≈ the same value, this is real (slow) drift, not a
+            // momentary bump. Motion/button interruptions do not erase it.
+            let persisted = self.pending.is_some_and(|(px, py, at)| {
+                now_ms.saturating_sub(at) <= PENDING_TTL_MS
+                    && (px - proposed.0).abs() <= self.cfg.jump_max
                     && (py - proposed.1).abs() <= self.cfg.jump_max
             });
             if !persisted {
-                self.pending = Some(proposed);
+                self.pending = Some((proposed.0, proposed.1, now_ms));
                 return Event::Rejected {
                     reason: Reject::Jump {
                         proposed,
@@ -537,6 +559,26 @@ mod tests {
         // …and anything beyond the calibrator's hard cap still clamps
         s.set_center((0.9, -0.9));
         assert_eq!(s.center(), (MAX_CENTER, -MAX_CENTER));
+    }
+
+    #[test]
+    fn interrupted_large_drift_still_confirms_persistence() {
+        // A noisy hand briefly nudges the stick between windows. The first
+        // window jump-rejects the large drift; the interruption must not
+        // erase persistence, so the next clean window adopts it.
+        let mut s = sampler();
+        let ev1 = feed(&mut s, 0, 7_000, 0.30, false);
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            Event::Rejected { reason: Reject::Jump { .. } }
+        )));
+        // brief motion/button interruption
+        for t in (7_000..7_500u64).step_by(DT as usize) {
+            s.push(t, (0.9, -0.9), true);
+        }
+        let ev2 = feed(&mut s, 7_500, 10_000, 0.30, false);
+        let new = last_update(&ev2).expect("drift must confirm after interruption");
+        assert!((new.0 - 0.30).abs() < 0.01, "got {new:?}");
     }
 
     #[test]
