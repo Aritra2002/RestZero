@@ -33,7 +33,7 @@ pub use deadzone::Deadzone;
 pub use profile::{device_key, Profile, StickProfile};
 pub use rest_detector::{RestConfig, RestDetector};
 pub use throw::{COMP_MIN, FULL_MIN, TRIGGER_FULL_MIN};
-pub use trigger::{TriggerCal, TriggerGuard};
+pub use trigger::{HeldGate, TriggerCal, TriggerGuard};
 
 /// Conversion between raw axis units and normalized `[-1, 1]` space.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -31,10 +31,48 @@ const TAU_MS: f64 = 500.0;
 /// How long a larger candidate resting offset must stay stable before it is
 /// adopted as drift rather than a finger resting on the trigger.
 const REST_HOLD_MS: u64 = 3_000;
-/// Allowed spread while a larger candidate resting offset is being confirmed.
-const REST_TOL: f64 = 0.025;
+/// Allowed tolerance band around a larger candidate resting offset while it
+/// is being confirmed. Worn trigger pots jitter by a few percent, so a tight
+/// per-sample tolerance (or resetting on the first noisy sample) would keep
+/// restarting the hold timer forever and leave the drifting trigger
+/// uncorrected.
+const REST_TOL: f64 = 0.08;
+/// Smoothing time constant for the candidate resting offset (milliseconds).
+const CAND_TAU_MS: f64 = 250.0;
 /// Rest baseline is never trusted above this deflection.
 const REST_CAP: f64 = 0.30;
+/// Candidates may briefly jitter above [`REST_CAP`] while confirming; the
+/// adopted baseline is still clamped to [`REST_CAP`]. Values above this are
+/// a genuine pull and immediately abandon the candidate.
+const CANDIDATE_CAP: f64 = REST_CAP + 0.05;
+/// How long a corrected trigger must remain pulled before it may block stick
+/// auto-recalibration. Single-frame sensor spikes are ignored, while a real
+/// held pull still blocks long before the 4 s stick-rest hold elapses.
+const HELD_DEBOUNCE_MS: u64 = 120;
+
+/// Debounces the "trigger is held" signal used to gate stick sampling.
+#[derive(Debug, Clone, Default)]
+pub struct HeldGate {
+    since: Option<u64>,
+}
+
+impl HeldGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed whether the corrected trigger is currently pulled; returns true
+    /// only after it has stayed pulled for [`HELD_DEBOUNCE_MS`]. Releasing
+    /// clears the gate immediately.
+    pub fn update(&mut self, now_ms: u64, held: bool) -> bool {
+        if !held {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) >= HELD_DEBOUNCE_MS
+    }
+}
 
 /// Corrects a trigger's released position back to zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -192,8 +230,11 @@ impl TriggerCal {
         let dt = self.last_ms.map(|prev| now_ms.saturating_sub(prev));
         self.last_ms = Some(now_ms);
 
-        // Values above the rest cap are a genuine pull, never rest.
-        if d > REST_CAP {
+        // Values clearly above the rest cap are a genuine pull, never rest.
+        // A small margin above the cap keeps sensor noise from aborting a
+        // candidate that sits close to the cap; the learned value itself is
+        // still clamped to REST_CAP.
+        if d > CANDIDATE_CAP {
             self.cand_since = None;
             return;
         }
@@ -226,7 +267,11 @@ impl TriggerCal {
         // hold period; real pulls move on and never qualify.
         match self.cand_since {
             Some(since) if (d - self.cand).abs() <= REST_TOL => {
-                self.cand += 0.2 * (d - self.cand);
+                let alpha = dt
+                    .filter(|dt| *dt > 0)
+                    .map(|dt| 1.0 - (-(dt as f64) / CAND_TAU_MS).exp())
+                    .unwrap_or(1.0);
+                self.cand += alpha * (d - self.cand);
                 if now_ms.saturating_sub(since) >= REST_HOLD_MS {
                     self.rest = self.cand.clamp(0.0, REST_CAP);
                     self.learned = true;
@@ -409,6 +454,38 @@ mod tests {
         );
         assert!(cal.apply(1.0) > 0.99);
         let _ = t;
+    }
+
+    #[test]
+    fn noisy_drift_near_rest_cap_is_still_learned() {
+        // Real hardware rests near 27.5 % with a few percent of jitter,
+        // occasionally crossing REST_CAP. The candidate hold must smooth
+        // through the noise instead of restarting forever (which blocked
+        // stick auto-recalibration via the held-trigger gate).
+        let mut cal = TriggerCal::new(0.0);
+        let noise: [f64; 10] = [-0.03, 0.02, -0.02, 0.03, 0.0, -0.025, 0.025, 0.01, -0.01, 0.03];
+        let mut learned_at = None;
+        for t in (0..8_000u64).step_by(DT_MS as usize) {
+            let d = (0.275 + noise[(t / DT_MS) as usize % noise.len()]).clamp(0.0, 1.0);
+            cal.observe(t, d);
+            if cal.learned() && learned_at.is_none() {
+                learned_at = Some(t);
+            }
+        }
+        assert!(learned_at.is_some_and(|t| t <= REST_HOLD_MS + 500));
+        assert!((cal.rest() - 0.275).abs() < 0.02, "rest = {}", cal.rest());
+        assert!(cal.apply(0.275) < 0.05, "rest output = {}", cal.apply(0.275));
+    }
+
+    #[test]
+    fn held_gate_ignores_single_frame_spikes() {
+        let mut g = HeldGate::new();
+        assert!(!g.update(0, true));
+        assert!(!g.update(10, false), "spike of one sample releases");
+        assert!(!g.update(20, true));
+        assert!(!g.update(100, true));
+        assert!(g.update(140, true), "sustained hold blocks after debounce");
+        assert!(!g.update(145, false), "release clears immediately");
     }
 
     #[test]

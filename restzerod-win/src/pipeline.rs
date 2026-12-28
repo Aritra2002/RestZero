@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use restzero_core::status::{Status, StickStatus, TriggerStatus};
 use restzero_core::{
     profile as profile_store, throw, AutoConfig, AutoEvent, AutoSampler, AxisRange, Deadzone,
-    Profile, RestConfig, StickCal, StickProfile, TriggerCal, TriggerGuard,
+    HeldGate, Profile, RestConfig, StickCal, StickProfile, TriggerCal, TriggerGuard,
 };
 
 /// Corrected trigger deflection above this counts as "held" and blocks
@@ -65,6 +65,9 @@ pub struct Pipeline {
     /// Glitch filter per trigger: bridges transient dropouts and smooths
     /// jitter from a worn trigger pot / flaky link.
     trig_guard: [TriggerGuard; 2],
+    /// Debounce for "trigger held" gating so a one-frame sensor spike does
+    /// not reset the stick rest hold.
+    trig_held: [HeldGate; 2],
     /// True raw trigger deflections `[0, 1]` as the pad reported them —
     /// the status API shows these for diagnosis.
     trig_raw: [f64; 2],
@@ -135,6 +138,7 @@ impl Pipeline {
                 throw::TriggerThrow::new(profile.trigger_full.1),
             ],
             trig_guard: [TriggerGuard::new(), TriggerGuard::new()],
+            trig_held: [HeldGate::new(), HeldGate::new()],
             trig_raw: [0.0, 0.0],
             trig_defl: [0.0, 0.0],
             profile,
@@ -153,8 +157,10 @@ impl Pipeline {
         Ok(p)
     }
 
-    fn correct_stick(s: &mut Stick, x: i16, y: i16, range: &AxisRange) -> (i16, i16, bool) {
-        s.raw = (range.to_norm(x as f64), range.to_norm(y as f64));
+    fn correct_stick(s: &mut Stick, range: &AxisRange) -> (i16, i16, bool) {
+        // `s.raw` was updated from this frame before the samplers ran, so
+        // rest detection, commit calibration, and output all use the same
+        // fresh frame (no one-frame lag from the previous packet).
         // Learn from the RE-CENTERED position: drift shifts the reachable
         // region, and only post-recenter values are what gets scaled —
         // learning from raw would leave a drifted pad short of full
@@ -231,9 +237,26 @@ impl Pipeline {
         // A real button press or a trigger pulled after rest correction
         // blocks stick sampling; a drift-corrected trigger reading near
         // zero does not, so unrelated stick drift still auto-recenters.
-        let held = raw.buttons != 0
-            || self.trig_cal[0].apply(self.trig_defl[0]) > TRIGGER_HELD_DEFL
-            || self.trig_cal[1].apply(self.trig_defl[1]) > TRIGGER_HELD_DEFL;
+        // Trigger-held is debounced so a one-frame sensor spike does not
+        // reset the stick rest hold.
+        let mut trig_held = false;
+        for i in 0..2 {
+            let pulled = self.trig_cal[i].apply(self.trig_defl[i]) > TRIGGER_HELD_DEFL;
+            if self.trig_held[i].update(now_ms, pulled) {
+                trig_held = true;
+            }
+        }
+        let held = raw.buttons != 0 || trig_held;
+
+        // Publish this frame's raw stick positions before the samplers run.
+        self.left.raw = (
+            self.range.to_norm(raw.thumb_lx as f64),
+            self.range.to_norm(raw.thumb_ly as f64),
+        );
+        self.right.raw = (
+            self.range.to_norm(raw.thumb_rx as f64),
+            self.range.to_norm(raw.thumb_ry as f64),
+        );
 
         // Stick samplers (rest detection + guardrails live in core).
         let mut persist = false;
@@ -258,10 +281,8 @@ impl Pipeline {
         {
             persist = true;
         }
-        let (lx, ly, lgrew) =
-            Self::correct_stick(&mut self.left, raw.thumb_lx, raw.thumb_ly, &self.range);
-        let (rx, ry, rgrew) =
-            Self::correct_stick(&mut self.right, raw.thumb_rx, raw.thumb_ry, &self.range);
+        let (lx, ly, lgrew) = Self::correct_stick(&mut self.left, &self.range);
+        let (rx, ry, rgrew) = Self::correct_stick(&mut self.right, &self.range);
         // Optional dead-sensor rescue: D-pad left/right and/or up/down
         // become full stick X/Y output for whichever axes are enabled.
         // Applied only to the output — never to the raw/learning path
@@ -339,6 +360,7 @@ impl Pipeline {
         }
         self.trig_cal = [TriggerCal::new(0.0), TriggerCal::new(0.0)];
         self.trig_throw = [throw::TriggerThrow::new(0.0), throw::TriggerThrow::new(0.0)];
+        self.trig_held = [HeldGate::new(), HeldGate::new()];
         if let Err(e) = self.save() {
             eprintln!("RestZero: profile save failed: {e}");
         }
@@ -1562,6 +1584,93 @@ mod tests {
             st.right.center[0].abs() < 0.01 && st.right.center[1].abs() < 0.01,
             "cleared drift must recenter, got {:?}",
             st.right.center
+        );
+    }
+
+    #[test]
+    fn sampler_sees_current_frame_not_previous_packet() {
+        let dir = tmpdir("freshsampler");
+        let mut p = Pipeline::new(dir, "xinput:slot0".into()).unwrap();
+        // Single drifting frame: status raw must reflect it immediately
+        // (the sampler used to be fed the previous packet's zeros).
+        let raw = RawPad {
+            thumb_lx: 9830, // ≈ +0.30
+            ..Default::default()
+        };
+        let _ = p.push(raw, 0);
+        let st = p.status("pad", 0);
+        assert!(
+            (st.left.raw[0] - 0.30).abs() < 0.01,
+            "raw = {:?}",
+            st.left.raw
+        );
+        // And a stream of drifting frames auto-recenters from the first one.
+        for t in (5..16_000u64).step_by(5) {
+            let _ = p.push(raw, t);
+        }
+        let st = p.status("pad", 16);
+        assert!((st.left.center[0] - 0.30).abs() < 0.02, "center = {:?}", st.left.center);
+    }
+
+    #[test]
+    fn noisy_trigger_drift_does_not_block_stick_auto_recalibration() {
+        // Real RT drift sits near 27.5 % with sensor jitter. The trigger
+        // baseline must still be learned despite the noise, otherwise the
+        // debounced held gate stays permanently asserted and stick drift
+        // never auto-recenters.
+        let dir = tmpdir("noisytrigstick");
+        let mut p = Pipeline::new(dir, "xinput:slot0".into()).unwrap();
+        let noise = [-8i16, 5, -5, 8, 0, -6, 6, 3, -3, 8];
+        let mut out = CorrectedPad::default();
+        for (i, t) in (0..20_000u64).step_by(5).enumerate() {
+            let lt = (70 + noise[i % noise.len()]) as u8;
+            let raw = RawPad {
+                thumb_lx: 9840, // ≈ +0.30
+                thumb_ly: -7200, // ≈ -0.22
+                lt,
+                ..Default::default()
+            };
+            out = p.push(raw, t);
+        }
+        assert!(
+            out.lt <= 12,
+            "noisy trigger drift must be corrected, got {}",
+            out.lt
+        );
+        assert_eq!(
+            (out.thumb_lx, out.thumb_ly),
+            (0, 0),
+            "stick drift must be auto-corrected despite noisy trigger drift"
+        );
+        let st = p.status("pad", 0);
+        assert!(
+            (st.left.center[0] - 0.30).abs() < 0.02
+                && (st.left.center[1] + 0.22).abs() < 0.02,
+            "left center = {:?}",
+            st.left.center
+        );
+    }
+
+    #[test]
+    fn single_frame_trigger_spikes_do_not_starve_stick_recall() {
+        let dir = tmpdir("spikestick");
+        let mut p = Pipeline::new(dir, "xinput:slot0".into()).unwrap();
+        let mut out = CorrectedPad::default();
+        for (i, t) in (0..18_000u64).step_by(5).enumerate() {
+            // One 5 ms trigger spike every second while the stick drifts.
+            let spike = (i % 200) == 37;
+            let raw = RawPad {
+                thumb_rx: 4260,
+                thumb_ry: -1000,
+                lt: if spike { 200 } else { 0 },
+                ..Default::default()
+            };
+            out = p.push(raw, t);
+        }
+        assert_eq!(
+            (out.thumb_rx, out.thumb_ry),
+            (0, 0),
+            "isolated trigger spikes must not reset the rest hold forever"
         );
     }
 

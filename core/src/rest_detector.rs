@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::calibrator::MAX_CENTER;
 
+fn median3(a: f64, b: f64, c: f64) -> f64 {
+    a.max(b.min(c)).min(b.max(c))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RestConfig {
     /// Max |raw| per axis (normalized) that can still be drift rather than a
@@ -59,6 +63,9 @@ pub struct RestDetector {
     cfg: RestConfig,
     /// (timestamp_ms, raw_x, raw_y) samples inside the stability window.
     samples: VecDeque<(u64, f64, f64)>,
+    /// Previous two raw samples for the one-sample glitch filter.
+    hist: [(f64, f64); 2],
+    seen: bool,
     /// When all conditions first became true (hold timer start).
     stable_since: Option<u64>,
 }
@@ -79,7 +86,22 @@ impl RestDetector {
     /// learned center: if drift changes direction or disappears and the pad
     /// returns to zero, the old center must not hide the new resting point.
     pub fn update(&mut self, now_ms: u64, raw: (f64, f64), buttons: bool) -> bool {
-        self.samples.push_back((now_ms, raw.0, raw.1));
+        // One-sample glitch filter: replace an isolated spike with the
+        // median of three consecutive raw samples. Sustained movement
+        // passes through one sample later; a lone worn-pot/wireless spike
+        // never resets the rest hold (which used to starve auto-calibration
+        // whenever spikes recurred faster than the 4 s hold).
+        let filtered = if !self.seen {
+            self.seen = true;
+            self.hist = [raw, raw];
+            raw
+        } else {
+            let prev2 = self.hist[0];
+            let prev1 = self.hist[1];
+            self.hist = [prev1, raw];
+            (median3(prev2.0, prev1.0, raw.0), median3(prev2.1, prev1.1, raw.1))
+        };
+        self.samples.push_back((now_ms, filtered.0, filtered.1));
         let window = self.cfg.stability_window_ms;
         while let Some(&(t, _, _)) = self.samples.front() {
             if now_ms.saturating_sub(t) > window {
@@ -89,8 +111,8 @@ impl RestDetector {
             }
         }
 
-        let near = raw.0.abs() <= self.cfg.proximity
-            && raw.1.abs() <= self.cfg.proximity;
+        let near = filtered.0.abs() <= self.cfg.proximity
+            && filtered.1.abs() <= self.cfg.proximity;
         let stable = self.stddev_within_floor();
         let ok = near && stable && !buttons;
 
@@ -274,10 +296,38 @@ mod tests {
             first >= 4_200 + hold,
             "hold did not restart: rest fired at {first}"
         );
+        // + one sample for the one-sample glitch filter.
         assert!(
-            first <= 4_200 + hold + 1_500,
+            first <= 4_200 + hold + 1_500 + DT_MS,
             "rest never arrived: {first}"
         );
+    }
+
+    #[test]
+    fn recurring_single_sample_spikes_do_not_starve_rest() {
+        // One isolated spike per second (as a worn pot or flaky wireless
+        // link can produce) used to keep resetting the 4 s hold forever.
+        let cfg = RestConfig::default();
+        let f = |t: u64| {
+            let j = (t % 40) as f64 / 8000.0 - 0.0025;
+            if t % 1_000 == 0 && t > 0 {
+                ((0.9, 0.9), false) // one 10 ms spike
+            } else {
+                ((0.30 + j, -0.24 - j), false)
+            }
+        };
+        let mut d = RestDetector::new(cfg);
+        let mut rests = 0;
+        let mut was = false;
+        for t in (0..12_000u64).step_by(DT_MS as usize) {
+            let (raw, buttons) = f(t);
+            let r = d.update(t, raw, buttons);
+            if r && !was {
+                rests += 1;
+            }
+            was = r;
+        }
+        assert!(rests >= 1, "periodic spikes must not prevent rest detection");
     }
 
     #[test]
