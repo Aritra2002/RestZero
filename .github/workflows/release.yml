@@ -183,6 +183,12 @@ jobs:
           )
           ls -l "$dist"
 
+      - name: Delete existing release if present
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
