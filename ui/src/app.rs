@@ -654,7 +654,7 @@ impl App {
                 0.0
             };
             let label_font = font_medium(12.5);
-            let max_label = (inner_r - inner_l - 16.0 - node_reserve).max(20.0);
+            let max_label = (inner_r - inner_l - 20.0 - node_reserve).max(20.0);
             let label = truncate_to_width(&p, &label, label_font.clone(), max_label);
             let label_w = p
                 .layout_no_wrap(label.clone(), label_font.clone(), TEXT)
@@ -678,7 +678,7 @@ impl App {
                 if connected { 1.0 } else { 0.15 },
             );
             p.text(
-                Pos2::new(inner_l + 16.0, cy),
+                Pos2::new(inner_l + 20.0, cy),
                 Align2::LEFT_CENTER,
                 label,
                 label_font,
@@ -686,7 +686,7 @@ impl App {
             );
 
             if node_reserve > 0.0 {
-                let sep_x = inner_l + 16.0 + label_w + 11.0;
+                let sep_x = inner_l + 20.0 + label_w + 11.0;
                 let node_x = sep_x + 9.0;
                 if node_x + node_w <= inner_r + 1.0 {
                     p.line_segment(
@@ -935,7 +935,7 @@ impl App {
         let cy = rect.center().y;
         let left = match &self.status {
             Some(s) => format!("up {}", format_uptime(s.uptime_sec)),
-            None => "polling 127.0.0.1:8477 ...".to_string(),
+            None => "polling ...".to_string(),
         };
         let left_font = mono(9.5);
         let left_w = p
@@ -952,7 +952,7 @@ impl App {
 
         let credit = restzero_core::provenance::credit();
         let credit_font = mono(9.5);
-        let credit_x = rect.left() + left_w + 14.0;
+        let credit_x = rect.left() + left_w + 24.0;
         let credit_w = p
             .layout_no_wrap(credit.clone(), credit_font.clone(), TEXT_FAINT)
             .size()
