@@ -14,6 +14,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-29
+
+### Fixed
+
+- Windows release binaries no longer crash on startup. CI and release
+  builds are pinned to the verified Rust 1.100.1 toolchain, with Windows
+  executables built on Ubuntu 24.04 and Linux executables on Ubuntu 22.04
+  for glibc compatibility.
+- Dashboard footer now shows a readable uptime (`up 2m 05s`, hours/days as
+  needed) and no longer displays the raw frame counter.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

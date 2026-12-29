@@ -49,8 +49,16 @@ pub fn version(program: &str) -> String {
 
 /// Compact one-line attribution shown in the dashboard footer.
 pub fn credit() -> String {
+    format!("github.com/{GITHUB_USER} · {LICENSE_SPDX}")
+}
+
+/// Compact tooltip text for the dashboard, using the GitHub handle only.
+pub fn dashboard_version(program: &str) -> String {
     format!(
-        "{AUTHOR} · github.com/{GITHUB_USER} · {LICENSE_SPDX}"
+        "{program} {VERSION}\n\
+         GitHub: github.com/{GITHUB_USER}\n\
+         License: {LICENSE_SPDX} <{LICENSE_URL}>\n\
+         Build: {BUILD_ID}"
     )
 }
 
@@ -79,9 +87,14 @@ mod tests {
         assert!(v.contains("https://github.com/aritra2002/restzero"));
         assert!(v.contains(BUILD_ID));
         let credit = credit();
-        assert!(credit.contains("Aritra Naskar"));
+        assert!(!credit.contains(AUTHOR));
         assert!(credit.contains("github.com/aritra2002"));
         assert!(credit.contains("AGPL-3.0-or-later"));
+        let tip = dashboard_version(APP_NAME);
+        assert!(!tip.contains(AUTHOR));
+        assert!(tip.contains("github.com/aritra2002"));
+        assert!(tip.contains("AGPL-3.0-or-later"));
+        assert!(tip.contains(BUILD_ID));
     }
 
     #[test]

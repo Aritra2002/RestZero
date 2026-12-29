@@ -600,7 +600,7 @@ impl App {
             ui.make_persistent_id("brand-lockup"),
             Sense::hover(),
         )
-        .on_hover_text(restzero_core::provenance::version("RestZero"));
+        .on_hover_text(restzero_core::provenance::dashboard_version("RestZero"));
 
         // ── connection pill ──────────────────────────────────────────────
         let pill_left = brand_rect.right() + 14.0;
@@ -934,7 +934,7 @@ impl App {
         let p = ui.painter().clone();
         let cy = rect.center().y;
         let left = match &self.status {
-            Some(s) => format!("{} frames   up {}s", s.frames, s.uptime_sec),
+            Some(s) => format!("up {}", format_uptime(s.uptime_sec)),
             None => "polling 127.0.0.1:8477 ...".to_string(),
         };
         let left_font = mono(9.5);
@@ -973,7 +973,7 @@ impl App {
             ui.make_persistent_id("footer-credit"),
             Sense::hover(),
         )
-        .on_hover_text(restzero_core::provenance::version("RestZero"));
+        .on_hover_text(restzero_core::provenance::dashboard_version("RestZero"));
 
         // Reduced-motion toggle chip on the right.
         let chip_label = "REDUCED MOTION";
@@ -1039,6 +1039,23 @@ impl App {
     }
 }
 
+/// Human-readable uptime shown in the footer.
+fn format_uptime(total_secs: u64) -> String {
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h {mins:02}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m {secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Truncate text to fit `max_w` using an ASCII ellipsis (no glyph tofu).
 fn truncate_to_width(
     p: &egui::Painter,
@@ -1076,5 +1093,24 @@ fn truncate_to_width(
         let mut out: String = chars[..lo].iter().collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_uptime;
+
+    #[test]
+    fn uptime_formats_by_magnitude() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(5), "5s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(60), "1m 00s");
+        assert_eq!(format_uptime(125), "2m 05s");
+        assert_eq!(format_uptime(3599), "59m 59s");
+        assert_eq!(format_uptime(3600), "1h 00m 00s");
+        assert_eq!(format_uptime(3725), "1h 02m 05s");
+        assert_eq!(format_uptime(86_400), "1d 00h 00m");
+        assert_eq!(format_uptime(90_065), "1d 01h 01m");
     }
 }

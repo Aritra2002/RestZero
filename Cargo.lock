@@ -2575,7 +2575,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "restzero-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "restzero-ui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "eframe",
  "restzero-core",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "restzerod"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ctrlc",
  "evdev",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "restzerod-win"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ctrlc",
  "eframe",

@@ -7,7 +7,7 @@ resolver = "2"
 members = ["core", "daemon", "ui", "restzerod-win"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 authors = ["Aritra Naskar <https://github.com/aritra2002>"]
 repository = "https://github.com/aritra2002/restzero"

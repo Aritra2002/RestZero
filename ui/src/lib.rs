@@ -16,6 +16,15 @@ pub mod widgets;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+/// Window title shown in the OS title bar.
+fn window_title() -> String {
+    format!(
+        "{} {}",
+        restzero_core::provenance::APP_NAME,
+        restzero_core::provenance::VERSION
+    )
+}
+
 /// Open the dashboard window. Blocks until the window is closed.
 pub fn run_dashboard() -> eframe::Result<()> {
     let (tx, rx) = mpsc::channel();
@@ -25,12 +34,7 @@ pub fn run_dashboard() -> eframe::Result<()> {
         "../../assets/branding/restzero-256.png"
     ))
     .expect("embedded RestZero icon PNG is valid");
-    let title = format!(
-        "RestZero {} — {} (@{})",
-        restzero_core::provenance::VERSION,
-        restzero_core::provenance::AUTHOR,
-        restzero_core::provenance::GITHUB_USER
-    );
+    let title = window_title();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size(app::WINDOW)
@@ -55,6 +59,19 @@ pub fn run_dashboard() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn window_title_is_brand_and_version_only() {
+        let title = window_title();
+        assert_eq!(
+            title,
+            format!("RestZero {}", restzero_core::provenance::VERSION)
+        );
+        assert!(!title.contains(restzero_core::provenance::AUTHOR));
+        assert!(!title.contains(restzero_core::provenance::GITHUB_USER));
+    }
+
     #[test]
     fn embedded_brand_icon_decodes() {
         let icon = eframe::icon_data::from_png_bytes(include_bytes!(
