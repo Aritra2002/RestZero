@@ -13,7 +13,95 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  linux:
+    runs-on: ubuntu-22.04
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build Linux binaries
+        run: cargo build --release --workspace
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: restzero-linux
+          path: |
+            target/release/restzerod
+            target/release/restzero-ui
+          if-no-files-found: error
+
+  windows:
+    runs-on: ubuntu-24.04
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install MinGW build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils-mingw-w64-x86-64 \
+            gcc-mingw-w64-x86-64 \
+            pkg-config
+
+      - name: Build Windows binaries
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu \
+            -p restzerod-win -p restzero-ui --bins
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: restzero-windows
+          path: |
+            target/x86_64-pc-windows-gnu/release/restzero.exe
+            target/x86_64-pc-windows-gnu/release/restzerod-win.exe
+            target/x86_64-pc-windows-gnu/release/restzero-ui.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows]
     runs-on: ubuntu-22.04
     env:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -28,49 +116,26 @@ jobs:
             > "$RUNNER_TEMP/release-notes.md"
           cat "$RUNNER_TEMP/release-notes.md"
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux and MinGW build dependencies
+      - name: Install zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            binutils-mingw-w64-x86-64 \
-            gcc-mingw-w64-x86-64 \
-            libgl1-mesa-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcb1-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libxrandr-dev \
-            pkg-config \
-            zip
+          sudo apt-get install -y zip
 
-      - name: Test workspace
-        run: cargo test --workspace
+      - name: Download Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: restzero-linux
+          path: target/release
 
-      - name: Build Linux binaries
-        run: cargo build --release --workspace
-
-      - name: Build Windows binaries
-        run: |
-          cargo build --release --target x86_64-pc-windows-gnu \
-            -p restzerod-win -p restzero-ui --bins
+      - name: Download Windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: restzero-windows
+          path: target/x86_64-pc-windows-gnu/release
 
       - name: Verify binary provenance and manifest
         run: |
+          chmod +x target/release/restzerod target/release/restzero-ui
           python3 -B scripts/make-manifest.py
           ./scripts/verify-provenance.sh --require-binaries
 
