@@ -60,19 +60,19 @@ impl Standby {
             .layout_no_wrap(eyebrow.to_owned(), mono_medium(9.5), eyebrow_col)
             .size()
             .x;
-        let start = cx - (ew + 14.0) * 0.5;
+        let start = cx - (ew + 21.0) * 0.5;
         let breath = if kind == StandbyKind::Waiting || kind == StandbyKind::Offline || kind == StandbyKind::Connecting {
             motion::breathe(time as f32, reduced)
         } else {
             1.0
         };
         p.circle_filled(
-            Pos2::new(start + 4.0, y),
+            Pos2::new(start + 6.0, y),
             3.0,
             alpha(dot_col, 0.35 + 0.65 * breath),
         );
         p.text(
-            Pos2::new(start + 14.0, y),
+            Pos2::new(start + 18.0, y),
             Align2::LEFT_CENTER,
             eyebrow,
             mono_medium(9.5),
