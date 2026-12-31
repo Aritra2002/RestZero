@@ -49,7 +49,7 @@ impl Standby {
         let radar_c = Pos2::new(cx, radar_cy);
         self.draw_radar(&p, radar_c, time, reduced);
 
-        let mut y = radar_cy + 86.0;
+        let mut y = radar_cy + 108.0;
         let (eyebrow, eyebrow_col, dot_col) = match kind {
             StandbyKind::Connecting => ("CONNECTING", TEXT_FAINT, AMBER),
             StandbyKind::Waiting => ("ENGINE ONLINE / WAITING", TEXT_FAINT, GREEN),
