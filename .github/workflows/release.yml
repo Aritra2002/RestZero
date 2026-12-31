@@ -147,22 +147,15 @@ jobs:
           linux_dir="$stage/$linux_name"
           mkdir -p "$linux_dir"
           cp target/release/restzero-ui "$linux_dir/"
-          cp scripts/start.sh scripts/stop.sh "$linux_dir/"
-          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$linux_dir/"
-          chmod +x \
-            "$linux_dir/restzero-ui" \
-            "$linux_dir/start.sh" \
-            "$linux_dir/stop.sh"
+          chmod +x "$linux_dir/restzero-ui"
           tar -C "$stage" -czf "$dist/$linux_name.tar.gz" "$linux_name"
 
           win_name="restzero-${tag}-windows-x86_64"
           win_dir="$stage/$win_name"
-          mkdir -p "$win_dir/docs"
+          mkdir -p "$win_dir"
           cp \
             target/x86_64-pc-windows-gnu/release/restzero.exe \
             "$win_dir/"
-          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$win_dir/"
-          cp docs/windows-setup.md "$win_dir/docs/"
           (cd "$stage" && zip -r -9 "$dist/$win_name.zip" "$win_name")
 
           cp MANIFEST.sha256 "$dist/"
