@@ -23,11 +23,8 @@ MANIFEST = ROOT / "MANIFEST.sha256"
 SKIP_DIRS = {"target", "run", ".git", "__pycache__", ".pytest_cache"}
 
 RELEASE_BINARIES = [
-    "target/release/restzerod",
     "target/release/restzero-ui",
     "target/x86_64-pc-windows-gnu/release/restzero.exe",
-    "target/x86_64-pc-windows-gnu/release/restzerod-win.exe",
-    "target/x86_64-pc-windows-gnu/release/restzero-ui.exe",
 ]
 LINE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 

@@ -4,24 +4,18 @@
 
 //! RestZero daemon (`restzerod`) — evdev grab → calibrate → uinput virtual pad.
 //!
-//! Loop: find physical controller → grab it → build a uinput clone →
-//! pump corrected events → on disconnect, ungrab and rescan.
-
-mod device;
-mod pump;
-// Status API lives in core so both daemons (Linux/Windows) serve it.
-pub use restzero_core::status;
-mod virtual_pad;
+//! Standalone headless engine. The one-file app with the dashboard embeds
+//! the same engine via [`restzerod::run_engine`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use evdev::InputEvent;
 use restzero_core::profile as profile_store;
 
-use pump::Pump;
-use virtual_pad::VirtualPad;
+use restzerod::run_engine;
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(750);
 
@@ -81,15 +75,15 @@ fn usage() -> String {
     format!(
         "RestZero daemon — system-wide stick-drift fix\n\
          \n\
-         Usage: restzerod [OPTIONS]\n\
-         \x20 --list             list input devices and exit\n\
-         \x20 --dry-run          don't grab/create pad; print corrected values\n\
-         \x20 --name SUBSTR      device name filter (default: 'Xbox Wireless Controller')\n\
-         \x20 --vid-pid VVVV:PPPP match by vendor:product instead of name\n\
-         \x20 --device PATH      use a specific /dev/input/eventN\n\
-         \x20 --deadzone R       override deadzone radius (0 = use profile)\n\
-         \x20 -V, --version      print version, author, license and build ID\n\
-         \x20 -h, --help         show this help\n\
+          Usage: restzerod [OPTIONS]\n\
+          \x20 --list             list input devices and exit\n\
+          \x20 --dry-run          don't grab/create pad; print corrected values\n\
+          \x20 --name SUBSTR      device name filter (default: 'Xbox Wireless Controller')\n\
+          \x20 --vid-pid VVVV:PPPP match by vendor:product instead of name\n\
+          \x20 --device PATH      use a specific /dev/input/eventN\n\
+          \x20 --deadzone R       override deadzone radius (0 = use profile)\n\
+          \x20 -V, --version      print version, author, license and build ID\n\
+          \x20 -h, --help         show this help\n\
          \n\
          {}",
         restzero_core::provenance::version(restzero_core::provenance::APP_NAME)
@@ -113,11 +107,53 @@ fn main() {
     }
 
     if args.list {
-        for (path, name, vid, pid) in device::list() {
-            println!(
-                "{}  {name}  ({vid:04x}:{pid:04x})",
-                path.display()
-            );
+        for (path, name, vid, pid) in restzerod::device::list() {
+            println!("{}  {name}  ({vid:04x}:{pid:04x})", path.display());
+        }
+        return;
+    }
+
+    if args.dry_run {
+        // Dry-run path: no virtual pad, just watch and print corrected values.
+        let config_dir = profile_store::default_dir();
+        if let Some((ctl, mut dev)) = restzerod::device::find(&args.name, args.vidpid, &Vec::new())
+            .map_err(|e| eprintln!("RestZero: scan error: {e}"))
+            .ok()
+            .flatten()
+        {
+            let mut p = match restzerod::pump::Pump::new(
+                &dev,
+                &ctl.name,
+                ctl.vid,
+                ctl.pid,
+                &ctl.uniq,
+                config_dir.clone(),
+                args.deadzone,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("RestZero: pump init failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            p.attach_shared(restzerod::status::Shared::new());
+            let mut status_every = std::time::Instant::now();
+            loop {
+                if SHUTDOWN.load(Ordering::SeqCst) {
+                    return;
+                }
+                if restzerod::pump::poll_readable(&mut dev, 100).unwrap_or(false) {
+                    if let Ok(events_iter) = dev.fetch_events() {
+                        let events: Vec<InputEvent> = events_iter.collect();
+                        p.ingest_only(events);
+                    }
+                }
+                p.feed_public();
+                if status_every.elapsed() >= Duration::from_secs(1) {
+                    println!("{}", p.status_line());
+                    status_every = std::time::Instant::now();
+                }
+            }
         }
         return;
     }
@@ -125,9 +161,7 @@ fn main() {
     ctrlc::set_handler(|| SHUTDOWN.store(true, Ordering::SeqCst))
         .expect("install Ctrl-C handler");
 
-    let config_dir = profile_store::default_dir();
     let shutdown = Arc::new(AtomicBool::new(false));
-    // Bridge ctrlc's static flag into the Arc the pump watches.
     {
         let shutdown = shutdown.clone();
         std::thread::spawn(move || loop {
@@ -139,165 +173,16 @@ fn main() {
         });
     }
 
-    let mut exclude: Vec<PathBuf> = Vec::new();
-    let mut status_every = std::time::Instant::now();
-
-    // Status API for the UI — independent of the fix: if this fails, the
-    // daemon still runs (spawn logs and returns on bind errors).
-    let shared = status::Shared::new();
-    status::spawn(shared.clone());
-
-    'outer: while !shutdown.load(Ordering::SeqCst) {
-        // --- discovery -------------------------------------------------
-        let found = if let Some(path) = &args.device {
-            match evdev::Device::open(path) {
-                Ok(dev) => {
-                    let id = dev.input_id();
-                    let ctl = device::Controller {
-                        path: path.clone(),
-                        name: dev.name().unwrap_or("?").to_string(),
-                        vid: id.vendor(),
-                        pid: id.product(),
-                        uniq: dev.unique_name().unwrap_or("").to_string(),
-                    };
-                    Some((ctl, dev))
-                }
-                Err(e) => {
-                    eprintln!("RestZero: open {}: {e}", path.display());
-                    None
-                }
-            }
-        } else {
-            match device::find(&args.name, args.vidpid, &exclude) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("RestZero: scan error: {e}");
-                    None
-                }
-            }
-        };
-
-        let Some((ctl, mut dev)) = found else {
-            std::thread::sleep(SCAN_INTERVAL);
-            continue;
-        };
-
-        // --- pump state first (its corrected values seed the pad) -------
-        let mut p = match Pump::new(
-            &dev,
-            &ctl.name,
-            ctl.vid,
-            ctl.pid,
-            &ctl.uniq,
-            config_dir.clone(),
-            args.deadzone,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("RestZero: pump init failed: {e}");
-                if !args.dry_run {
-                    let _ = dev.ungrab();
-                }
-                std::thread::sleep(SCAN_INTERVAL);
-                continue;
-            }
-        };
-        p.attach_shared(shared.clone());
-
-        // --- grab + virtual pad ---------------------------------------
-        if !args.dry_run {
-            if let Err(e) = dev.grab() {
-                eprintln!("RestZero: grab {}: {e} (already grabbed?)", ctl.path.display());
-                std::thread::sleep(SCAN_INTERVAL);
-                continue;
-            }
-        }
-
-        let mut pad = if args.dry_run {
-            None
-        } else {
-            match VirtualPad::clone_from(&dev, &p.seed_values()) {
-                Ok(p) => {
-                    if let Some(node) = &p.node {
-                        exclude.push(node.clone());
-                        eprintln!("RestZero: virtual pad at {}", node.display());
-                    }
-                    Some(p)
-                }
-                Err(e) => {
-                    eprintln!("RestZero: uinput clone failed: {e}");
-                    let _ = dev.ungrab();
-                    std::thread::sleep(SCAN_INTERVAL);
-                    continue;
-                }
-            }
-        };
-        if let Some(node) = pad.as_ref().and_then(|p| p.node.as_ref()) {
-            p.stats.virtual_node = node.display().to_string();
-        }
-
-        eprintln!(
-            "RestZero: attached to '{}' ({:04x}:{:04x} uniq={}) key={}",
-            ctl.name,
-            ctl.vid,
-            ctl.pid,
-            ctl.uniq,
-            ctl.device_key()
-        );
-        if let Err(e) = p.emit_initial(&mut pad) {
-            eprintln!("RestZero: initial emit failed: {e}");
-        }
-
-        // --- pump ------------------------------------------------------
-        let res = if args.dry_run {
-            dry_run_loop(&mut p, &mut dev, &shutdown, &mut status_every)
-        } else {
-            p.run(&mut dev, &mut pad, &shutdown)
-        };
-
-        // --- teardown / reconnect -------------------------------------
-        if !args.dry_run {
-            let _ = dev.ungrab();
-        }
-        p.save_now();
-        match res {
-            Ok(()) => break 'outer, // clean shutdown
-            Err(e) => {
-                eprintln!("RestZero: device lost ({e}); rescanning…");
-                // Flip the UI to its disconnected state right away.
-                shared.publish(status::Status {
-                    device: ctl.name.clone(),
-                    ..Default::default()
-                });
-                // Give BT a moment to re-enumerate before scanning again.
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-
-    shared.publish(status::Status::default());
-    eprintln!("RestZero: exited");
-}
-
-/// Dry-run: no grab, no uinput — just watch and print corrected values.
-fn dry_run_loop(
-    p: &mut Pump,
-    dev: &mut evdev::Device,
-    shutdown: &Arc<AtomicBool>,
-    status_every: &mut std::time::Instant,
-) -> std::io::Result<()> {
-    loop {
-        if shutdown.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        if pump::poll_readable(dev, 100)? {
-            let events: Vec<evdev::InputEvent> = dev.fetch_events()?.collect();
-            p.ingest_only(events);
-        }
-        p.feed_public();
-        if status_every.elapsed() >= Duration::from_secs(1) {
-            println!("{}", p.status_line());
-            *status_every = std::time::Instant::now();
-        }
+    if let Err(e) = run_engine(
+        restzerod::Args {
+            name: args.name,
+            vidpid: args.vidpid,
+            device: args.device,
+            deadzone: args.deadzone,
+        },
+        shutdown,
+    ) {
+        eprintln!("RestZero: {e}");
+        std::process::exit(1);
     }
 }

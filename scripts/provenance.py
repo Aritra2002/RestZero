@@ -40,11 +40,8 @@ DIGEST_SKIP_FILES = {"MANIFEST.sha256", "LICENSE", "NOTICE"}
 DIGEST_SKIP_SUFFIXES = {".md", ".markdown"}
 
 RELEASE_BINARIES = [
-    "target/release/restzerod",
     "target/release/restzero-ui",
     "target/x86_64-pc-windows-gnu/release/restzero.exe",
-    "target/x86_64-pc-windows-gnu/release/restzerod-win.exe",
-    "target/x86_64-pc-windows-gnu/release/restzero-ui.exe",
 ]
 WINDOWS_BINARIES = {p for p in RELEASE_BINARIES if p.endswith(".exe")}
 

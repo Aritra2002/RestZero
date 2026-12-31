@@ -49,16 +49,14 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Build Linux binaries
-        run: cargo build --release --workspace
+      - name: Build Linux binary
+        run: cargo build --release -p restzero-ui
 
-      - name: Upload Linux binaries
+      - name: Upload Linux binary
         uses: actions/upload-artifact@v4
         with:
           name: restzero-linux
-          path: |
-            target/release/restzerod
-            target/release/restzero-ui
+          path: target/release/restzero-ui
           if-no-files-found: error
 
   windows:
@@ -85,19 +83,16 @@ jobs:
             gcc-mingw-w64-x86-64 \
             pkg-config
 
-      - name: Build Windows binaries
+      - name: Build Windows binary
         run: |
           cargo build --release --target x86_64-pc-windows-gnu \
-            -p restzerod-win -p restzero-ui --bins
+            -p restzerod-win --bin restzero
 
-      - name: Upload Windows binaries
+      - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
           name: restzero-windows
-          path: |
-            target/x86_64-pc-windows-gnu/release/restzero.exe
-            target/x86_64-pc-windows-gnu/release/restzerod-win.exe
-            target/x86_64-pc-windows-gnu/release/restzero-ui.exe
+          path: target/x86_64-pc-windows-gnu/release/restzero.exe
           if-no-files-found: error
 
   publish:
@@ -116,18 +111,13 @@ jobs:
             > "$RUNNER_TEMP/release-notes.md"
           cat "$RUNNER_TEMP/release-notes.md"
 
-      - name: Install zip
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zip
-
-      - name: Download Linux binaries
+      - name: Download Linux binary
         uses: actions/download-artifact@v4
         with:
           name: restzero-linux
           path: target/release
 
-      - name: Download Windows binaries
+      - name: Download Windows binary
         uses: actions/download-artifact@v4
         with:
           name: restzero-windows
@@ -135,7 +125,7 @@ jobs:
 
       - name: Verify binary provenance and manifest
         run: |
-          chmod +x target/release/restzerod target/release/restzero-ui
+          chmod +x target/release/restzero-ui
           python3 -B scripts/make-manifest.py
           ./scripts/verify-provenance.sh --require-binaries
 
@@ -148,37 +138,21 @@ jobs:
           rm -rf "$dist" "$stage"
           mkdir -p "$dist" "$stage"
 
-          linux_name="restzero-${tag}-linux-x86_64"
-          linux_dir="$stage/$linux_name"
-          mkdir -p "$linux_dir"
-          cp target/release/restzerod target/release/restzero-ui "$linux_dir/"
-          cp scripts/start.sh scripts/stop.sh "$linux_dir/"
-          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$linux_dir/"
-          chmod +x \
-            "$linux_dir/restzerod" \
-            "$linux_dir/restzero-ui" \
-            "$linux_dir/start.sh" \
-            "$linux_dir/stop.sh"
-          tar -C "$stage" -czf "$dist/$linux_name.tar.gz" "$linux_name"
+          # Copy raw executables (no tar/zip — GitHub Releases hosts them directly).
+          cp target/release/restzero-ui "$dist/restzero-${tag}-linux-x86_64"
+          cp target/x86_64-pc-windows-gnu/release/restzero.exe \
+            "$dist/restzero-${tag}-windows-x86_64.exe"
 
-          win_name="restzero-${tag}-windows-x86_64"
-          win_dir="$stage/$win_name"
-          mkdir -p "$win_dir/docs"
-          cp \
-            target/x86_64-pc-windows-gnu/release/restzero.exe \
-            target/x86_64-pc-windows-gnu/release/restzerod-win.exe \
-            target/x86_64-pc-windows-gnu/release/restzero-ui.exe \
-            "$win_dir/"
-          cp LICENSE NOTICE README.md PROVENANCE.md CHANGELOG.md "$win_dir/"
-          cp docs/windows-setup.md "$win_dir/docs/"
-          (cd "$stage" && zip -r -9 "$dist/$win_name.zip" "$win_name")
+          chmod +x \
+            "$dist/restzero-${tag}-linux-x86_64" \
+            "$dist/restzero-${tag}-windows-x86_64.exe"
 
           cp MANIFEST.sha256 "$dist/"
           (
             cd "$dist"
             sha256sum \
-              "restzero-${tag}-linux-x86_64.tar.gz" \
-              "restzero-${tag}-windows-x86_64.zip" \
+              "restzero-${tag}-linux-x86_64" \
+              "restzero-${tag}-windows-x86_64.exe" \
               MANIFEST.sha256 > SHA256SUMS
           )
           ls -l "$dist"
@@ -197,8 +171,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           dist="$RUNNER_TEMP/dist"
           gh release create "$tag" \
-            "$dist/restzero-${tag}-linux-x86_64.tar.gz" \
-            "$dist/restzero-${tag}-windows-x86_64.zip" \
+            "$dist/restzero-${tag}-linux-x86_64" \
+            "$dist/restzero-${tag}-windows-x86_64.exe" \
             "$dist/MANIFEST.sha256" \
             "$dist/SHA256SUMS" \
             --title "RestZero ${tag}" \

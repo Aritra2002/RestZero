@@ -25,6 +25,13 @@ and this project adheres to
 - Dashboard footer now shows a readable uptime (`up 2m 05s`, hours/days as
   needed) and no longer displays the raw frame counter.
 
+### Changed
+
+- Single double-clickable binary per platform: `restzero-ui` on Linux and
+  `restzero.exe` on Windows now auto-start the fix engine in the background
+  on launch — no separate engine binary or manual startup needed on either
+  platform.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added
