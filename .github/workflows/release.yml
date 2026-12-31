@@ -111,11 +111,6 @@ jobs:
             > "$RUNNER_TEMP/release-notes.md"
           cat "$RUNNER_TEMP/release-notes.md"
 
-      - name: Install zip
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zip
-
       - name: Download Linux binary
         uses: actions/download-artifact@v4
         with:
@@ -143,27 +138,21 @@ jobs:
           rm -rf "$dist" "$stage"
           mkdir -p "$dist" "$stage"
 
-          linux_name="restzero-${tag}-linux-x86_64"
-          linux_dir="$stage/$linux_name"
-          mkdir -p "$linux_dir"
-          cp target/release/restzero-ui "$linux_dir/"
-          chmod +x "$linux_dir/restzero-ui"
-          tar -C "$stage" -czf "$dist/$linux_name.tar.gz" "$linux_name"
+          # Copy raw executables (no tar/zip — GitHub Releases hosts them directly).
+          cp target/release/restzero-ui "$dist/restzero-${tag}-linux-x86_64"
+          cp target/x86_64-pc-windows-gnu/release/restzero.exe \
+            "$dist/restzero-${tag}-windows-x86_64.exe"
 
-          win_name="restzero-${tag}-windows-x86_64"
-          win_dir="$stage/$win_name"
-          mkdir -p "$win_dir"
-          cp \
-            target/x86_64-pc-windows-gnu/release/restzero.exe \
-            "$win_dir/"
-          (cd "$stage" && zip -r -9 "$dist/$win_name.zip" "$win_name")
+          chmod +x \
+            "$dist/restzero-${tag}-linux-x86_64" \
+            "$dist/restzero-${tag}-windows-x86_64.exe"
 
           cp MANIFEST.sha256 "$dist/"
           (
             cd "$dist"
             sha256sum \
-              "restzero-${tag}-linux-x86_64.tar.gz" \
-              "restzero-${tag}-windows-x86_64.zip" \
+              "restzero-${tag}-linux-x86_64" \
+              "restzero-${tag}-windows-x86_64.exe" \
               MANIFEST.sha256 > SHA256SUMS
           )
           ls -l "$dist"
@@ -182,8 +171,8 @@ jobs:
           tag="$GITHUB_REF_NAME"
           dist="$RUNNER_TEMP/dist"
           gh release create "$tag" \
-            "$dist/restzero-${tag}-linux-x86_64.tar.gz" \
-            "$dist/restzero-${tag}-windows-x86_64.zip" \
+            "$dist/restzero-${tag}-linux-x86_64" \
+            "$dist/restzero-${tag}-windows-x86_64.exe" \
             "$dist/MANIFEST.sha256" \
             "$dist/SHA256SUMS" \
             --title "RestZero ${tag}" \
