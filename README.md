@@ -14,21 +14,22 @@ input to games through a virtual controller. Leave it running while you play.
 
 ## Download
 
-Download **one executable** from [GitHub Releases](https://github.com/aritra2002/restzero/releases/latest).
-It opens the dashboard and starts the correction engine automatically.
+Open the [latest GitHub release](https://github.com/aritra2002/restzero/releases/latest).
+Under **Assets**, download **one executable** for your platform and `SHA256SUMS`.
+The executable opens the dashboard and starts the correction engine automatically.
 
-| Platform | v1.1.1 download |
+| Platform | Filename for v1.2.0 |
 |---|---|
-| Linux x86_64 | [`restzero-v1.1.1-linux-x86_64`](https://github.com/aritra2002/restzero/releases/download/v1.1.1/restzero-v1.1.1-linux-x86_64) |
-| Windows x86_64 | [`restzero-v1.1.1-windows-x86_64.exe`](https://github.com/aritra2002/restzero/releases/download/v1.1.1/restzero-v1.1.1-windows-x86_64.exe) |
+| Linux x86_64 | `restzero-v1.2.0-linux-x86_64` |
+| Windows x86_64 | `restzero-v1.2.0-windows-x86_64.exe` |
 
 `SHA256SUMS` lists the hashes of both downloads and `MANIFEST.sha256`. The
 manifest covers the tagged source tree and the two executables under their
 build paths. Use the checksums from the same release as your download.
 
-> The dashboard guide below describes the current source tree. The published
-> `v1.1.1` tag predates the four-tab dashboard. See [Unreleased](CHANGELOG.md#unreleased)
-> for the changes since that build.
+> The four-tab dashboard requires [v1.2.0](CHANGELOG.md#120---2027-01-02) or
+> later. If the latest release is older, [build from source](#build-and-test)
+> to try it. For any other version, use the filenames from that release.
 
 ### Linux
 
@@ -36,8 +37,8 @@ Save `SHA256SUMS` beside the executable, then run these commands from that folde
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
-chmod +x restzero-v1.1.1-linux-x86_64
-./restzero-v1.1.1-linux-x86_64
+chmod +x restzero-v1.2.0-linux-x86_64
+./restzero-v1.2.0-linux-x86_64
 ```
 
 Check that the executable reports `OK` before launching it. RestZero needs
@@ -53,7 +54,7 @@ Vibration also requires write access to a controller that supports rumble.
 
 ### Windows
 
-Double-click `restzero-v1.1.1-windows-x86_64.exe` and connect an XInput
+Double-click `restzero-v1.2.0-windows-x86_64.exe` and connect an XInput
 controller. The app includes the ViGEmBus installer. Windows may ask for
 permission to install the driver. Select the virtual Xbox 360 controller in
 your game if it lists both devices. See [Windows setup](docs/windows-setup.md)

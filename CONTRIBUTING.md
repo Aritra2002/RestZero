@@ -160,8 +160,9 @@ repository's **Releases** page. See `RELEASING.md` for the full checklist.
 3. Run `cargo +1.100.1 test --workspace` so `Cargo.lock` records the new version.
 4. Move the relevant `## [Unreleased]` entries in `CHANGELOG.md` into a
    new `## [X.Y.Z] - YYYY-MM-DD` section.
-5. Update the download links and follow the [release checklist](RELEASING.md)
-   to check the version, build both executables and verify provenance.
+5. Update the example filenames and changelog links in both download guides.
+   Follow the [release checklist](RELEASING.md) to check the version, build
+   both executables and verify provenance.
 
 ### Tag and publish
 

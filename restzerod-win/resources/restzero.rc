@@ -7,8 +7,8 @@
 1 ICON "restzero.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,1,1,0
-PRODUCTVERSION 1,1,1,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -21,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Aritra Naskar\0"
             VALUE "FileDescription", "RestZero — game controller drift fix (engine + dashboard)\0"
-            VALUE "FileVersion", "1.1.1\0"
+            VALUE "FileVersion", "1.2.0\0"
             VALUE "InternalName", "restzero\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Aritra Naskar · AGPL-3.0-or-later\0"
             VALUE "OriginalFilename", "restzero.exe\0"
             VALUE "ProductName", "RestZero\0"
-            VALUE "ProductVersion", "1.1.1\0"
+            VALUE "ProductVersion", "1.2.0\0"
             VALUE "Comments", "https://github.com/aritra2002/restzero\0"
         END
     END

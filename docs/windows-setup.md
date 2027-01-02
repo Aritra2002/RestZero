@@ -8,25 +8,25 @@ dFX:AN-7be353450feac6ce
 
 ## Download and verify
 
-Download `restzero-v1.1.1-windows-x86_64.exe` and `SHA256SUMS` from the
-[same GitHub release](https://github.com/aritra2002/restzero/releases/tag/v1.1.1).
+Open the [latest GitHub release](https://github.com/aritra2002/restzero/releases/latest).
+Under **Assets**, download the file ending in `-windows-x86_64.exe` and `SHA256SUMS`.
 The executable includes the dashboard, correction engine and ViGEmBus driver
 installer. Keep it in a folder where you can run it again.
+
+> The four-tab dashboard and XInput routing in this guide require
+> [v1.2.0](../CHANGELOG.md#120---2027-01-02) or later. If your download has a
+> different version, use its filename in the commands below.
 
 Open PowerShell in that folder and compare the two hashes:
 
 ```powershell
-Get-FileHash .\restzero-v1.1.1-windows-x86_64.exe -Algorithm SHA256
-Select-String -Path .\SHA256SUMS -SimpleMatch 'restzero-v1.1.1-windows-x86_64.exe'
+Get-FileHash .\restzero-v1.2.0-windows-x86_64.exe -Algorithm SHA256
+Select-String -Path .\SHA256SUMS -SimpleMatch 'restzero-v1.2.0-windows-x86_64.exe'
 ```
 
 The 64 hexadecimal characters must match, ignoring case. RestZero is
 unsigned, so Windows SmartScreen may display a warning. If the hash differs
 or you are unsure about the download, stop before running it.
-
-> The instructions below describe the current source tree. The published
-> `v1.1.1` build predates the four tabs and the new XInput routing. See
-> [Unreleased](../CHANGELOG.md#unreleased) for the changes.
 
 ## Connect a controller
 
@@ -100,9 +100,9 @@ choose **Quit RestZero** in Settings to stop the app.
 Run one of these commands from PowerShell with other copies closed:
 
 ```powershell
-.\restzero-v1.1.1-windows-x86_64.exe --monitor
-.\restzero-v1.1.1-windows-x86_64.exe --engine-only
-.\restzero-v1.1.1-windows-x86_64.exe --version
+.\restzero-v1.2.0-windows-x86_64.exe --monitor
+.\restzero-v1.2.0-windows-x86_64.exe --engine-only
+.\restzero-v1.2.0-windows-x86_64.exe --version
 ```
 
 - `--monitor` skips driver setup and virtual output. **Monitor only** shows

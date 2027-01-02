@@ -14,6 +14,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-02
+
 ### Added
 
 - Four Calibration Deck tabs: Live, Health Check, Profiles and Settings.
@@ -32,13 +34,17 @@ and this project adheres to
 
 ### Changed
 
-- Live numbers show the latest sample. The graphical instruments, Rescue
-  drawer, calibration steps and profile changes animate independently of
-  correction. Motion can follow the system preference. Keyboard shortcuts,
-  zoom and scrolling keep controls accessible in smaller windows.
-- Both desktop apps use an in-process engine. Standalone development tools
-  retain the loopback API. Commands now report pending, applied, saved and
-  failed changes for the selected controller and profile.
+- Live numbers show the latest sample while the stick and trigger indicators
+  move smoothly. The Rescue drawer can reverse mid-animation. Calibration,
+  profile switches and reconnections have distinct transitions. Motion can
+  follow the system preference or be reduced in Settings.
+- Keyboard shortcuts, zoom and scrolling keep controls accessible in smaller
+  windows. Live and Health Check show the buttons each controller supports.
+  Rescue offers an axis when both opposing D-pad directions are available.
+- Both desktop apps communicate with the engine in memory. Standalone tools
+  retain the loopback API. Use matching engine and dashboard versions: the
+  new command format identifies the controller, connection, profile and
+  revision. The dashboard shows pending, applied, saved and failed changes.
 - Linux discovers multiple compatible evdev pads and additional axis
   layouts. Windows waits for a physical controller and a spare XInput slot
   before creating each virtual pad. Games may see both devices.

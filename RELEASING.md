@@ -24,8 +24,9 @@ Keep these in sync when cutting a release:
 3. The new versioned section in `CHANGELOG.md`:
    `## [X.Y.Z] - YYYY-MM-DD`.
 4. Refresh `Cargo.lock` with Cargo and commit it with the release.
-5. Update versioned download links and example filenames in `README.md` and
-   `docs/windows-setup.md`.
+5. Update the changelog links and example filenames in `README.md` and
+   `docs/windows-setup.md`. Keep the download links pointing to `releases/latest`
+   so they work before the new tag is published.
 
 `scripts/release-notes.py` checks the workspace version, Windows resources,
 versioned changelog section and optional tag. Review the printed notes and
