@@ -9,10 +9,10 @@ edition.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "RestZero daemon: evdev grab -> calibrate -> uinput virtual pad + web dashboard"
+description = "RestZero Linux engine: evdev input, calibration and uinput virtual gamepads"
 
 [dependencies]
 restzero-core = { path = "../core" }
 evdev = "0.12"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"

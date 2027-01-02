@@ -130,7 +130,7 @@ those entries into the next version section when tagging a release.
 python3 scripts/provenance.py stamp
 
 # 3. Run the contributor checks.
-cargo test --workspace
+cargo +1.100.1 test --workspace --locked
 python3 scripts/provenance.py verify
 ```
 
@@ -157,63 +157,28 @@ repository's **Releases** page. See `RELEASING.md` for the full checklist.
    `restzerod-win/resources/restzero.rc`,
    `restzerod-win/resources/restzerod-win.rc`, and
    `ui/resources/restzero-ui.rc`.
-3. Run `cargo test --workspace` so `Cargo.lock` records the new version.
+3. Run `cargo +1.100.1 test --workspace` so `Cargo.lock` records the new version.
 4. Move the relevant `## [Unreleased]` entries in `CHANGELOG.md` into a
    new `## [X.Y.Z] - YYYY-MM-DD` section.
-5. Validate locally:
-
-   ```bash
-   python3 scripts/provenance.py stamp
-   python3 scripts/release-notes.py
-   cargo test --workspace
-   python3 scripts/provenance.py verify
-   ```
+5. Update the download links and follow the [release checklist](RELEASING.md)
+   to check the version, build both executables and verify provenance.
 
 ### Tag and publish
 
 The tag must look like `vMAJOR.MINOR.PATCH` and match `Cargo.toml`, the
-Windows resources, and `CHANGELOG.md`:
+Windows resources and `CHANGELOG.md`. Use a new version for each release:
+the workflow replaces any existing GitHub Release with the same tag.
 
-```bash
-git add .
-git commit -s -m "release: v1.0.0"
-git tag -a v1.0.0 -m "RestZero v1.0.0"
-git push origin main
-git push origin v1.0.0
-```
+The workflow tests the workspace, builds both desktop apps, checks their
+embedded build IDs and publishes four files under **Releases → vX.Y.Z**:
 
-Pushing the tag runs the release workflow automatically:
+- `restzero-vX.Y.Z-linux-x86_64`
+- `restzero-vX.Y.Z-windows-x86_64.exe`
+- `MANIFEST.sha256`
+- `SHA256SUMS`
 
-1. Verifies provenance headers, then checks the tag against the version
-   files and extracts the matching changelog section as release notes.
-2. Runs `cargo test --workspace`.
-3. Builds the Linux release binaries and cross-compiles the Windows
-   release binaries (`x86_64-pc-windows-gnu`).
-4. Regenerates `MANIFEST.sha256` and verifies every binary's embedded
-   `dFX-build-v1:…` build ID against the tagged source tree.
-5. Packages the builds under `$RUNNER_TEMP` (outside the repository, so
-   the build ID and manifest stay unchanged) and publishes them with
-   `gh release create` using the changelog section as release notes.
-
-Published release assets:
-
-- `restzero-vX.Y.Z-linux-x86_64.tar.gz` — `restzerod`, `restzero-ui`,
-  `start.sh`, `stop.sh`, `LICENSE`, `NOTICE`, `README.md`,
-  `PROVENANCE.md`, `CHANGELOG.md`.
-- `restzero-vX.Y.Z-windows-x86_64.zip` — `restzero.exe`,
-  `restzerod-win.exe`, `restzero-ui.exe`, `docs/windows-setup.md`,
-  `LICENSE`, `NOTICE`, `README.md`, `PROVENANCE.md`, `CHANGELOG.md`.
-- `MANIFEST.sha256` and `SHA256SUMS` for verification.
-
-Users download the archives from **Releases → vX.Y.Z** on GitHub.
-
-The workflow uses the built-in `GITHUB_TOKEN` with
-`permissions: contents: write`; no extra secrets are needed. Once the
-repository is on GitHub, enable Actions and make sure repository workflow
-permissions allow write access if the organization restricts the default
-token. Use a new version tag for each release: pushing a tag whose release
-already exists will make `gh release create` fail, so bump the patch/minor/
-major version instead of moving an existing tag.
+Each platform download includes the engine and dashboard. The workflow uses
+the built-in `GITHUB_TOKEN` with `permissions: contents: write`.
 
 ## Legal note
 

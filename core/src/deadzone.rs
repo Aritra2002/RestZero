@@ -81,7 +81,7 @@ mod tests {
         let inside = mag(dz.apply(0.079, 0.0));
         let outside = mag(dz.apply(0.081, 0.0));
         assert_eq!(inside, 0.0);
-        assert!(outside >= 0.0 && outside < 0.005, "jump at edge: {outside}");
+        assert!((0.0..0.005).contains(&outside), "jump at edge: {outside}");
     }
 
     #[test]
@@ -100,7 +100,10 @@ mod tests {
         for step in 8..=100 {
             let v = step as f64 / 100.0;
             let m = mag(dz.apply(v, 0.0));
-            assert!(m >= prev - 1e-12, "magnitude decreased at {v}: {m} < {prev}");
+            assert!(
+                m >= prev - 1e-12,
+                "magnitude decreased at {v}: {m} < {prev}"
+            );
             prev = m;
         }
     }

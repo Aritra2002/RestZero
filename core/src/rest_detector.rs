@@ -65,9 +65,10 @@ pub struct RestDetector {
     samples: VecDeque<(u64, f64, f64)>,
     /// Previous two raw samples for the one-sample glitch filter.
     hist: [(f64, f64); 2],
-    seen: bool,
     /// When all conditions first became true (hold timer start).
     stable_since: Option<u64>,
+    /// Movement of the stick itself, independent of the trigger/button gate.
+    moving: bool,
 }
 
 impl RestDetector {
@@ -78,6 +79,25 @@ impl RestDetector {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.samples.clear();
+        self.stable_since = None;
+        self.moving = false;
+    }
+
+    pub(crate) fn moving(&self) -> bool {
+        self.moving
+    }
+
+    pub(crate) fn last_ms(&self) -> Option<u64> {
+        self.samples.back().map(|s| s.0)
+    }
+
+    /// A gap or an invalid reading discards all earlier evidence of rest.
+    pub(crate) fn has_prior_sample(&self) -> bool {
+        self.samples.len() >= 2
+    }
+
     /// Feed one sample; returns `true` once rest has been observed for
     /// [`RestConfig::hold_ms`]. `buttons` is true if any button/trigger is
     /// genuinely held (corrected trigger deflection, not drift).
@@ -86,23 +106,45 @@ impl RestDetector {
     /// learned center: if drift changes direction or disappears and the pad
     /// returns to zero, the old center must not hide the new resting point.
     pub fn update(&mut self, now_ms: u64, raw: (f64, f64), buttons: bool) -> bool {
+        // Validate before the median filter: it can hide a NaN from the
+        // detector while the sampler would still collect the raw value.
+        if !(-1.0..=1.0).contains(&raw.0) || !(-1.0..=1.0).contains(&raw.1) {
+            self.reset();
+            return false;
+        }
+        let window = self.cfg.stability_window_ms;
+        if let Some(prev) = self.last_ms() {
+            if now_ms < prev || now_ms - prev > window {
+                self.reset();
+            } else if now_ms == prev {
+                // A repeated poll contributes no new evidence. A button
+                // event in the same millisecond must still break the hold.
+                if buttons {
+                    self.stable_since = None;
+                }
+                return self
+                    .stable_since
+                    .is_some_and(|t| now_ms - t >= self.cfg.hold_ms);
+            }
+        }
         // One-sample glitch filter: replace an isolated spike with the
         // median of three consecutive raw samples. Sustained movement
         // passes through one sample later; a lone worn-pot/wireless spike
         // never resets the rest hold (which used to starve auto-calibration
         // whenever spikes recurred faster than the 4 s hold).
-        let filtered = if !self.seen {
-            self.seen = true;
+        let filtered = if self.samples.is_empty() {
             self.hist = [raw, raw];
             raw
         } else {
             let prev2 = self.hist[0];
             let prev1 = self.hist[1];
             self.hist = [prev1, raw];
-            (median3(prev2.0, prev1.0, raw.0), median3(prev2.1, prev1.1, raw.1))
+            (
+                median3(prev2.0, prev1.0, raw.0),
+                median3(prev2.1, prev1.1, raw.1),
+            )
         };
         self.samples.push_back((now_ms, filtered.0, filtered.1));
-        let window = self.cfg.stability_window_ms;
         while let Some(&(t, _, _)) = self.samples.front() {
             if now_ms.saturating_sub(t) > window {
                 self.samples.pop_front();
@@ -111,9 +153,9 @@ impl RestDetector {
             }
         }
 
-        let near = filtered.0.abs() <= self.cfg.proximity
-            && filtered.1.abs() <= self.cfg.proximity;
+        let near = filtered.0.abs() <= self.cfg.proximity && filtered.1.abs() <= self.cfg.proximity;
         let stable = self.stddev_within_floor();
+        self.moving = !near || (self.has_prior_sample() && !stable);
         let ok = near && stable && !buttons;
 
         if !ok {
@@ -130,15 +172,15 @@ impl RestDetector {
     }
 
     fn stddev_within_floor(&self) -> bool {
-        let n = self.samples.len();
-        if n < 2 {
+        if !self.has_prior_sample() {
             return false; // not enough data to judge stability yet
         }
-        let nf = n as f64;
+        let nf = self.samples.len() as f64;
         let (mx, my) = {
-            let (sx, sy) = self.samples.iter().fold((0.0, 0.0), |acc, &(_, x, y)| {
-                (acc.0 + x, acc.1 + y)
-            });
+            let (sx, sy) = self
+                .samples
+                .iter()
+                .fold((0.0, 0.0), |acc, &(_, x, y)| (acc.0 + x, acc.1 + y));
             (sx / nf, sy / nf)
         };
         let (vx, vy) = self.samples.iter().fold((0.0, 0.0), |acc, &(_, x, y)| {
@@ -183,6 +225,48 @@ mod tests {
             ((j, j), false)
         };
         assert!(run(cfg, 8_000, f), "should detect rest");
+    }
+
+    #[test]
+    fn duplicate_timestamps_cannot_supply_stability_evidence() {
+        let mut d = RestDetector::default();
+        for _ in 0..100 {
+            assert!(!d.update(0, (0.02, 0.0), false));
+        }
+        assert!(!d.holding(), "only one instant has been observed");
+        for t in (10..=5_000).step_by(10) {
+            d.update(t, (0.02, 0.0), false);
+        }
+        assert!(d.update(5_000, (0.02, 0.0), false));
+        assert!(
+            !d.update(5_000, (0.02, 0.0), true),
+            "buttons still interrupt"
+        );
+    }
+
+    #[test]
+    fn invalid_input_breaks_a_hold_even_when_the_median_would_hide_it() {
+        for bad in [f64::NAN, f64::INFINITY, -1.2] {
+            let mut d = RestDetector::default();
+            for t in (0..5_000).step_by(10) {
+                d.update(t, (0.02, 0.0), false);
+            }
+            assert!(!d.update(5_000, (0.02, bad), false));
+            assert!(!d.holding());
+            assert!(!d.update(5_010, (0.02, 0.0), false));
+        }
+    }
+
+    #[test]
+    fn clock_restart_requires_a_fresh_hold_on_the_new_timeline() {
+        let mut d = RestDetector::default();
+        for t in (10_000..15_000).step_by(10) {
+            d.update(t, (0.02, 0.0), false);
+        }
+        for t in (0..=4_000).step_by(10) {
+            assert!(!d.update(t, (0.02, 0.0), false));
+        }
+        assert!(d.update(4_010, (0.02, 0.0), false));
     }
 
     #[test]
@@ -263,7 +347,11 @@ mod tests {
         let cfg = RestConfig::default();
         // ±4% square-wave noise → stddev ≈ 4% > noise floor 1.5%
         let f = |t: u64| {
-            let v = if (t / 100) % 2 == 0 { 0.04 } else { -0.04 };
+            let v = if (t / 100).is_multiple_of(2) {
+                0.04
+            } else {
+                -0.04
+            };
             ((v, v), false)
         };
         assert!(!run(cfg, 8_000, f), "noisy stick counted as rest");
@@ -310,7 +398,7 @@ mod tests {
         let cfg = RestConfig::default();
         let f = |t: u64| {
             let j = (t % 40) as f64 / 8000.0 - 0.0025;
-            if t % 1_000 == 0 && t > 0 {
+            if t.is_multiple_of(1_000) && t > 0 {
                 ((0.9, 0.9), false) // one 10 ms spike
             } else {
                 ((0.30 + j, -0.24 - j), false)
@@ -327,7 +415,10 @@ mod tests {
             }
             was = r;
         }
-        assert!(rests >= 1, "periodic spikes must not prevent rest detection");
+        assert!(
+            rests >= 1,
+            "periodic spikes must not prevent rest detection"
+        );
     }
 
     #[test]
@@ -354,6 +445,9 @@ mod tests {
             }
             in_rest = r;
         }
-        assert!(rests >= 2, "expected rest for drift and after it cleared, got {rests}");
+        assert!(
+            rests >= 2,
+            "expected rest for drift and after it cleared, got {rests}"
+        );
     }
 }

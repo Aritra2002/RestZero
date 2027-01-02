@@ -15,6 +15,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Learning and response controls. Missing fields use the original v1 behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuning {
+    pub locked: bool,
+    pub learn_range: bool,
+    pub trigger_guard: bool,
+    pub rumble: bool,
+    pub hold_ms: u64,
+    pub sample_ms: u64,
+    pub noise: f64,
+    pub response: f64,
+    pub trigger_deadzone: f64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            locked: false,
+            learn_range: true,
+            trigger_guard: true,
+            rumble: true,
+            hold_ms: crate::RestConfig::default().hold_ms,
+            sample_ms: crate::AutoConfig::default().window_ms,
+            noise: crate::RestConfig::default().noise_floor,
+            response: 1.0,
+            trigger_deadzone: 0.0,
+        }
+    }
+}
+
 /// Profile of one stick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StickProfile {
@@ -49,9 +80,12 @@ pub struct Profile {
     pub left: StickProfile,
     pub right: StickProfile,
     /// Trigger rest baselines as `(LT, RT)` deflection fractions (`0..1`).
-    /// `0.0` = not yet learned. Optional so v1 files still load.
+    /// Older files use `0.0` for both unknown and fully released.
     #[serde(default)]
     pub triggers: (f64, f64),
+    /// Distinguish a measured zero from a new profile on reconnect.
+    #[serde(default)]
+    pub trigger_measured: [bool; 2],
     /// Learned full-pull throw per trigger as `(LT, RT)` deflection
     /// fractions — a trigger whose physical stop reports only 0.94 still
     /// reaches 100 % output. `0.0` = unlearned → passthrough.
@@ -74,6 +108,8 @@ pub struct Profile {
     /// flags are independent and can be enabled at once.
     #[serde(default)]
     pub rescue_ry: bool,
+    #[serde(default)]
+    pub tuning: Tuning,
     /// Unix seconds of last save.
     pub updated_at_unix: u64,
     /// Schema version for future migration.
@@ -81,6 +117,7 @@ pub struct Profile {
 }
 
 pub const SCHEMA: u32 = 1;
+pub const MAX_PROFILES: usize = 32;
 
 impl Profile {
     pub fn new(key: impl Into<String>) -> Self {
@@ -89,11 +126,13 @@ impl Profile {
             left: StickProfile::default(),
             right: StickProfile::default(),
             triggers: (0.0, 0.0),
+            trigger_measured: [false; 2],
             trigger_full: (0.0, 0.0),
             rescue_lx: false,
             rescue_ly: false,
             rescue_rx: false,
             rescue_ry: false,
+            tuning: Tuning::default(),
             updated_at_unix: now_unix(),
             schema: SCHEMA,
         }
@@ -105,6 +144,198 @@ impl Profile {
 
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(s)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        use crate::{
+            calibrator::MAX_CENTER,
+            throw::{SHORT_FULL_MIN, TRIGGER_FULL_MIN},
+        };
+        if self.schema != SCHEMA {
+            return Err(format!("Unsupported profile version {}", self.schema));
+        }
+        for stick in [&self.left, &self.right] {
+            if !(-MAX_CENTER..=MAX_CENTER).contains(&stick.center.0)
+                || !(-MAX_CENTER..=MAX_CENTER).contains(&stick.center.1)
+                || !(0.0..=0.9).contains(&stick.deadzone)
+                || stick
+                    .full_scale
+                    .iter()
+                    .any(|v| *v != 0.0 && !(SHORT_FULL_MIN..=1.0).contains(v))
+            {
+                return Err("Invalid stick center, range or deadzone".into());
+            }
+        }
+        if [self.triggers.0, self.triggers.1]
+            .iter()
+            .any(|v| !(0.0..=0.30).contains(v))
+            || [self.trigger_full.0, self.trigger_full.1]
+                .iter()
+                .any(|v| *v != 0.0 && !(TRIGGER_FULL_MIN..=1.0).contains(v))
+        {
+            return Err("Invalid trigger baseline or travel".into());
+        }
+        let t = &self.tuning;
+        if !(1000..=15000).contains(&t.hold_ms)
+            || !(500..=5000).contains(&t.sample_ms)
+            || !(0.005..=0.08).contains(&t.noise)
+            || !(0.5..=2.0).contains(&t.response)
+            || !(0.0..=0.4).contains(&t.trigger_deadzone)
+        {
+            return Err("Calibration settings out of range".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Revision {
+    pub label: String,
+    pub at: u64,
+    pub data: Profile,
+}
+
+fn default_name() -> String {
+    "Default".into()
+}
+
+/// Keep the active v1 profile at the root of the file. Presets and undo
+/// snapshots are written in the same atomic rename, including on switches.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Preset {
+    #[serde(flatten)]
+    pub data: Profile,
+    #[serde(default = "default_name")]
+    pub name: String,
+    #[serde(default)]
+    pub game: String,
+    #[serde(default)]
+    pub history: Vec<Revision>,
+}
+
+impl Preset {
+    pub fn new(data: Profile, name: String) -> Self {
+        Self {
+            data,
+            name,
+            game: String::new(),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn remember(&mut self, label: &str) {
+        self.history.insert(
+            0,
+            Revision {
+                label: label.to_owned(),
+                at: now_unix(),
+                data: self.data.clone(),
+            },
+        );
+        self.history.truncate(8);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Library {
+    #[serde(flatten)]
+    pub active: Preset,
+    #[serde(default)]
+    pub presets: Vec<Preset>,
+    /// The most recently removed preset, including its own undo history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<Preset>,
+    /// Only set for temporary game activation. Save this alongside all edits
+    /// so an unplug or exit cannot turn the game into the startup selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_profile: Option<String>,
+}
+
+pub(crate) fn valid_label(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= max && !s.chars().any(char::is_control)
+}
+
+impl Library {
+    fn new(key: &str) -> Self {
+        Self {
+            active: Preset::new(Profile::new(key), default_name()),
+            presets: Vec::new(),
+            deleted: None,
+            return_profile: None,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Preset> {
+        std::iter::once(&self.active).chain(&self.presets)
+    }
+
+    pub fn validate(&self, key: &str) -> Result<(), String> {
+        let mut names = std::collections::HashSet::new();
+        let mut games = std::collections::HashSet::new();
+        if self.presets.len() >= MAX_PROFILES {
+            return Err(format!(
+                "A controller can have up to {MAX_PROFILES} profiles"
+            ));
+        }
+        for p in self.iter() {
+            if !valid_label(&p.name, 40) || !names.insert(p.name.to_lowercase()) {
+                return Err("Choose a unique profile name of 1–40 characters".into());
+            }
+            if !p.game.is_empty()
+                && (!valid_label(&p.game, 120)
+                    || p.game.contains(['/', '\\'])
+                    || !games.insert(p.game.to_lowercase()))
+            {
+                return Err("Enter a unique game executable name without its folder".into());
+            }
+        }
+        for p in self.iter().chain(self.deleted.iter()) {
+            if p.history.len() > 8 {
+                return Err("Invalid profile history".into());
+            }
+            for data in std::iter::once(&p.data).chain(p.history.iter().map(|r| &r.data)) {
+                if data.key != key {
+                    return Err("Profile belongs to a different controller".into());
+                }
+                data.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(dir: &Path, key: &str) -> io::Result<(Self, String)> {
+        let path = existing_path(dir, key)?;
+        match read_library(&path, key) {
+            Ok(book) => Ok((book.unwrap_or_else(|| Self::new(key)), String::new())),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let backup = path.with_extension(format!(
+                    "json.invalid-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                fs::rename(&path, &backup)?;
+                Ok((
+                    Self::new(key),
+                    format!(
+                        "Invalid profile ({e}). Original kept at {}. Using defaults.",
+                        backup.display()
+                    ),
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&mut self, dir: &Path) -> io::Result<()> {
+        self.validate(&self.active.data.key)
+            .map_err(io::Error::other)?;
+        let path = file_for(dir, &self.active.data.key);
+        check_owner(&path, &self.active.data.key)?;
+        self.active.data.updated_at_unix = now_unix();
+        let bytes = serde_json::to_vec_pretty(self)?;
+        atomic_write(&path, &bytes)
     }
 }
 
@@ -128,59 +359,148 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Sanitize a device key for use as a filename.
-///
-/// Windows forbids `:` in filenames (and parses `xinput:slot0` as a device
-/// namespace → `ERROR_INVALID_PARAMETER`), so colons become `_` everywhere —
-/// keys keep their colons, only the filename changes. [`load`] falls back to
-/// the legacy colon name so pre-change profiles still open.
+/// Keep common keys readable. Escape `_`, uppercase and all other bytes so
+/// even a case-insensitive volume can distinguish every controller. The dot
+/// after `pad` separates this namespace from both legacy filename formats.
 fn file_for(dir: &Path, key: &str) -> PathBuf {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for b in key.bytes() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => encoded.push(b as char),
+            b':' => encoded.push('_'),
+            _ => write!(encoded, "%{b:02x}").unwrap(),
+        }
+    }
+    // Leave room for the temporary and backup suffixes on long device paths.
+    let mut path = dir.to_owned();
+    let mut rest = encoded.as_str();
+    while rest.len() > 180 {
+        path.push(format!("pad.{}", &rest[..180]));
+        rest = &rest[180..];
+    }
+    path.join(format!("pad.{rest}.json"))
+}
+
+fn legacy_file_for(dir: &Path, key: &str, colons: bool) -> PathBuf {
     let safe: String = key
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (colons && c == ':') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     dir.join(format!("{safe}.json"))
 }
 
-/// Pre-sanitization naming (colons allowed) — only used as a read fallback.
-fn legacy_file_for(dir: &Path, key: &str) -> PathBuf {
-    let safe: String = key
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_') { c } else { '_' })
-        .collect();
-    dir.join(format!("{safe}.json"))
+pub fn atomic_write(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension(format!(
+        "tmp-{}-{}-{}",
+        std::process::id(),
+        now_unix(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&tmp, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
-/// Save `profile` under `dir`, creating the directory if needed.
 pub fn save(dir: &Path, profile: &Profile) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut p = profile.clone();
-    p.updated_at_unix = now_unix();
-    // write-then-rename so a crash never truncates an existing profile
-    let target = file_for(dir, &profile.key);
-    let tmp = target.with_extension("json.tmp");
-    fs::write(&tmp, p.to_json())?;
-    fs::rename(&tmp, &target)
+    let path = existing_path(dir, &profile.key)?;
+    let mut book = read_library(&path, &profile.key)?.unwrap_or_else(|| Library::new(&profile.key));
+    book.active.data = profile.clone();
+    book.save(dir)
+}
+
+/// A legacy file may have been written by a different pad whose original
+/// identifier sanitized to the same string. Never migrate or modify that file.
+fn existing_path(dir: &Path, key: &str) -> io::Result<PathBuf> {
+    let path = file_for(dir, key);
+    if path.try_exists()? || key.chars().count() > 250 {
+        return Ok(path);
+    }
+    for colons in [false, true] {
+        if colons && (cfg!(windows) || !key.contains(':')) {
+            break;
+        }
+        let old = legacy_file_for(dir, key, colons);
+        match check_owner(&old, key) {
+            Ok(false) => continue,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
+            _ => return Ok(old), // open() preserves a damaged original
+        }
+    }
+    Ok(path)
+}
+
+fn check_owner(path: &Path, key: &str) -> io::Result<bool> {
+    #[derive(Deserialize)]
+    struct Owner {
+        key: String,
+    }
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let owner: Owner =
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if owner.key != key {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Profile path belongs to another controller",
+        ));
+    }
+    Ok(true)
+}
+
+fn read_library(path: &Path, key: &str) -> io::Result<Option<Library>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut book: Library =
+        serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if book.active.data.key != key {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Profile path belongs to another controller",
+        ));
+    }
+    book.validate(key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Re-evaluate running games on each new attachment. Never depend on the
+    // previous dashboard or its watcher surviving a disconnect.
+    if let Some(name) = book.return_profile.take() {
+        if let Some(manual) = book.presets.iter_mut().find(|p| p.name == name) {
+            std::mem::swap(&mut book.active, manual);
+        }
+    }
+    Ok(Some(book))
 }
 
 /// Load the profile for `key`, or `Ok(None)` if it doesn't exist yet.
 pub fn load(dir: &Path, key: &str) -> io::Result<Option<Profile>> {
-    let path = file_for(dir, key);
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // Profiles saved before the filename sanitization carried colons.
-            match fs::read_to_string(legacy_file_for(dir, key)) {
-                Ok(s) => s,
-                Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e2) => return Err(e2),
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    Profile::from_json(&raw)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok(read_library(&existing_path(dir, key)?, key)?.map(|book| book.active.data))
 }
 
 /// Default storage location: `$RESTZERO_CONFIG_DIR`, else
@@ -204,18 +524,17 @@ mod tests {
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "restzero-test-{}-{name}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("restzero-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
     }
 
     #[test]
     fn key_format() {
-        assert_eq!(device_key(0x045e, 0x02e0, "83:25:80:40:43:4a"),
-                   "045e:02e0:83:25:80:40:43:4a");
+        assert_eq!(
+            device_key(0x045e, 0x02e0, "83:25:80:40:43:4a"),
+            "045e:02e0:83:25:80:40:43:4a"
+        );
         assert_eq!(device_key(0x045e, 0x02e0, ""), "045e:02e0");
     }
 
@@ -245,6 +564,68 @@ mod tests {
 
         // unknown key → None, not an error
         assert!(load(&dir, "dead:beef").expect("no error").is_none());
+    }
+
+    #[test]
+    fn two_open_libraries_keep_distinct_keys_even_on_case_insensitive_filesystems() {
+        let dir = tmpdir("distinct");
+        let keys = [
+            "045e:02e0:a:b",
+            "045e:02e0:a_b",
+            "045e:02e0:A_b",
+            "045e:02e0:a/b",
+        ];
+        let mut books = keys.map(|key| Library::open(&dir, key).unwrap().0);
+        for (i, book) in books.iter_mut().enumerate() {
+            book.active.name = format!("Game {i}");
+            book.save(&dir).unwrap();
+        }
+        let mut paths = std::collections::HashSet::new();
+        for (i, key) in keys.iter().enumerate() {
+            let (book, warning) = Library::open(&dir, key).unwrap();
+            assert!(warning.is_empty());
+            assert_eq!(book.active.name, format!("Game {i}"));
+            assert!(paths.insert(file_for(&dir, key).to_string_lossy().to_lowercase()));
+        }
+    }
+
+    #[test]
+    fn a_legacy_name_is_only_used_by_the_matching_controller() {
+        let dir = tmpdir("old-sanitized");
+        fs::create_dir_all(&dir).unwrap();
+        let original = "045e:02e0:a:b";
+        let other = "045e:02e0:a_b";
+        let path = dir.join("045e_02e0_a_b.json");
+        let mut p = Profile::new(original);
+        p.rescue_lx = true;
+        fs::write(&path, p.to_json()).unwrap();
+        let (mut book, _) = Library::open(&dir, other).unwrap();
+        assert!(!book.active.data.rescue_lx);
+        book.save(&dir).unwrap();
+        assert!(load(&dir, original).unwrap().unwrap().rescue_lx);
+        assert_eq!(fs::read_to_string(path).unwrap(), p.to_json());
+    }
+
+    #[test]
+    fn a_save_cannot_overwrite_a_foreign_profile_that_appeared_after_open() {
+        let dir = tmpdir("foreign");
+        let (mut book, _) = Library::open(&dir, "a").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let path = file_for(&dir, "a");
+        let other = Profile::new("b").to_json();
+        fs::write(&path, &other).unwrap();
+        assert!(book.save(&dir).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), other);
+    }
+
+    #[test]
+    fn long_physical_identifiers_still_round_trip() {
+        let dir = tmpdir("long-key");
+        let key = device_key(1, 2, &"long port:⚙/".repeat(30));
+        let mut p = Profile::new(&key);
+        p.rescue_ly = true;
+        save(&dir, &p).unwrap();
+        assert!(load(&dir, &key).unwrap().unwrap().rescue_ly);
     }
 
     #[test]
@@ -309,11 +690,16 @@ mod tests {
         p.right.center = (0.05, 0.0);
         save(&dir, &p).expect("save");
         assert_eq!(
-            load(&dir, &key).expect("load").expect("exists").right.center,
+            load(&dir, &key)
+                .expect("load")
+                .expect("exists")
+                .right
+                .center,
             (0.05, 0.0)
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn legacy_colon_filename_still_loads() {
         // Profiles written before sanitization used colons in the filename.
@@ -321,7 +707,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let key = "045e:02e0:aa:bb";
         let p = Profile::new(key);
-        fs::write(legacy_file_for(&dir, key), p.to_json()).unwrap();
+        fs::write(legacy_file_for(&dir, key, true), p.to_json()).unwrap();
         let loaded = load(&dir, key).expect("load").expect("exists");
         assert_eq!(loaded.key, key);
     }

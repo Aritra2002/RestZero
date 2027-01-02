@@ -15,7 +15,9 @@ const DT_MS: u64 = 10; // 100 Hz stick reporting
 
 /// Deterministic "random" noise in [-1, 1], cheap and seedable.
 fn noise(seed: u64) -> f64 {
-    let x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let x = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let r = (x >> 33) as f64 / (1u64 << 31) as f64;
     r - 1.0
 }
@@ -40,7 +42,9 @@ fn slow_drift_is_neutralized_over_time() {
 
         match sampler.push(t as u64, raw, false) {
             AutoEvent::Updated { new, .. } => cal = StickCal::from_centers(new.0, new.1),
-            AutoEvent::Rejected { reason: Reject::Jump { .. } } => {}
+            AutoEvent::Rejected {
+                reason: Reject::Jump { .. },
+            } => {}
             _ => {}
         }
 

@@ -7,53 +7,33 @@
 
 use eframe::egui::{self, Align2, Color32, Mesh, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
-use crate::icons::Icon;
 use crate::motion;
 use crate::theme::*;
-use crate::widgets::{self, ButtonStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandbyKind {
     Connecting,
     Waiting,
     Offline,
+    Pinned,
 }
 
-pub struct Standby {
-    pub last_copy_at: Option<f64>,
-}
-
-impl Standby {
-    pub fn new() -> Self {
-        Self { last_copy_at: None }
-    }
-
-    /// Draw the standby view and return true when the command chip was
-    /// copied this frame.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        &mut self,
-        ui: &mut Ui,
-        rect: Rect,
-        kind: StandbyKind,
-        time: f64,
-        dt: f32,
-        reduced: bool,
-    ) -> bool {
+impl StandbyKind {
+    pub fn draw(self, ui: &mut Ui, rect: Rect, time: f64, reduced: bool) {
         let p = ui.painter().clone();
         let cx = rect.center().x;
-        let col_w = (rect.width() - 80.0).clamp(300.0, 620.0);
 
         // Layout is centered as one calm column.
         let radar_cy = rect.center().y - 94.0;
         let radar_c = Pos2::new(cx, radar_cy);
-        self.draw_radar(&p, radar_c, time, reduced);
+        Self::draw_radar(&p, radar_c, time, reduced);
 
         let mut y = radar_cy + 108.0;
-        let (eyebrow, eyebrow_col, dot_col) = match kind {
+        let (eyebrow, eyebrow_col, dot_col) = match self {
             StandbyKind::Connecting => ("CONNECTING", TEXT_FAINT, AMBER),
             StandbyKind::Waiting => ("ENGINE ONLINE / WAITING", TEXT_FAINT, GREEN),
             StandbyKind::Offline => ("ENGINE OFFLINE", TEXT_FAINT, RED),
+            StandbyKind::Pinned => ("WAITING FOR SELECTED CONTROLLER", TEXT_FAINT, AMBER),
         };
         // Eyebrow with breathing status dot (only while waiting/offline).
         let ew = p
@@ -61,11 +41,7 @@ impl Standby {
             .size()
             .x;
         let start = cx - (ew + 21.0) * 0.5;
-        let breath = if kind == StandbyKind::Waiting || kind == StandbyKind::Offline || kind == StandbyKind::Connecting {
-            motion::breathe(time as f32, reduced)
-        } else {
-            1.0
-        };
+        let breath = motion::breathe(time as f32, reduced);
         p.circle_filled(
             Pos2::new(start + 6.0, y),
             3.0,
@@ -80,15 +56,14 @@ impl Standby {
         );
         y += 22.0;
 
-        let (heading, body, hint, command): (&str, &[&str], &[&str], Option<&str>) = match kind {
+        let (heading, body, hint): (&str, &[&str], &[&str]) = match self {
             StandbyKind::Connecting => (
-                "Looking for the fix engine",
+                "Starting the controller engine",
                 &[
-                    "Checking the local status endpoint on 127.0.0.1:8477.",
-                    "This window reconnects by itself.",
+                    "Checking for controllers and virtual output.",
+                    "The dashboard connects automatically.",
                 ],
                 &[],
-                None,
             ),
             StandbyKind::Waiting => {
                 #[cfg(windows)]
@@ -97,13 +72,12 @@ impl Standby {
                         "Controller not detected",
                         &[
                             "The fix engine is online and watching for a controller.",
-                            "Power it on: Settings > Bluetooth > Add device.",
+                            "Connect it by USB or use Settings > Bluetooth > Add device.",
                         ],
                         &[
-                            "If it is paired to your phone, disconnect it there first -",
-                            "a controller talks to only one device at a time. Or plug in USB.",
+                            "Use XInput mode if your controller has a mode switch.",
+                            "If it is connected to another device, disconnect it there first.",
                         ],
-                        None,
                     )
                 }
                 #[cfg(not(windows))]
@@ -114,46 +88,36 @@ impl Standby {
                             "The fix engine is online and watching for a controller.",
                             "Connect it by USB or pair it over Bluetooth.",
                         ],
-                        &[
-                            "The dashboard appears here within a second of it connecting.",
-                        ],
-                        None,
+                        &["The dashboard opens automatically when the controller connects."],
                     )
                 }
             }
-            StandbyKind::Offline => {
-                #[cfg(windows)]
-                {
-                    (
-                        "Engine offline",
-                        &[
-                            "The local fix engine is not responding on 127.0.0.1:8477.",
-                            "Start RestZero again to bring the engine and dashboard back:",
-                        ],
-                        &[
-                            "Closing the console stops the engine. Keep this window open -",
-                            "it retries every second while the engine is offline.",
-                        ],
-                        Some("restzero.exe"),
-                    )
-                }
-                #[cfg(not(windows))]
-                {
-                    (
-                        "Engine offline",
-                        &[
-                            "The local fix engine is not responding on 127.0.0.1:8477.",
-                            "Start it, then this window reconnects automatically:",
-                        ],
-                        &[
-                            "Keep this window open - it retries every second while offline.",
-                        ],
-                        Some("sudo ./scripts/start.sh"),
-                    )
-                }
-            }
+            StandbyKind::Pinned => (
+                "Controller disconnected",
+                &[
+                    "Reconnect the selected controller or pick another one above.",
+                    "Your saved profiles will be ready when it returns.",
+                ],
+                &[],
+            ),
+            StandbyKind::Offline => (
+                "Engine offline",
+                &[
+                    "RestZero cannot confirm controller output.",
+                    "If the engine has stopped, quit and reopen RestZero.",
+                ],
+                &[],
+            ),
         };
 
+        ui.interact(rect, ui.make_persistent_id("standby"), egui::Sense::hover())
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Label,
+                    true,
+                    format!("{heading}. {} {}", body.join(" "), hint.join(" ")),
+                )
+            });
         p.text(
             Pos2::new(cx, y),
             Align2::CENTER_TOP,
@@ -173,73 +137,7 @@ impl Standby {
             y += 19.0;
         }
 
-        let mut copied = false;
-        if let Some(cmd) = command {
-            y += 8.0;
-            let chip_h = 40.0;
-            let font = mono_medium(11.5);
-            let tw = p.layout_no_wrap(cmd.to_owned(), font.clone(), TEXT).size().x;
-            let chip_w = (tw + 82.0).min(col_w);
-            let chip = Rect::from_min_size(Pos2::new(cx - chip_w * 0.5, y), Vec2::new(chip_w, chip_h));
-            p.rect_filled(chip, 10.0, RAISED);
-            p.rect_stroke(chip, 10.0, Stroke::new(1.0_f32, STROKE_STRONG));
-            p.rect_stroke(
-                chip.shrink(1.0),
-                9.0,
-                Stroke::new(1.0_f32, Color32::from_white_alpha(8)),
-            );
-            p.text(
-                Pos2::new(chip.left() + 16.0, chip.center().y),
-                Align2::LEFT_CENTER,
-                cmd,
-                font,
-                TEXT,
-            );
-            // tiny divider before the copy action
-            p.line_segment(
-                [
-                    Pos2::new(chip.right() - 44.0, chip.top() + 8.0),
-                    Pos2::new(chip.right() - 44.0, chip.bottom() - 8.0),
-                ],
-                Stroke::new(1.0_f32, STROKE),
-            );
-            let copy_rect = Rect::from_min_size(
-                Pos2::new(chip.right() - 38.0, chip.top() + 5.0),
-                Vec2::new(32.0, chip_h - 10.0),
-            );
-            let recently_copied = self
-                .last_copy_at
-                .is_some_and(|t| time - t < 1.4);
-            let resp = widgets::button(
-                ui,
-                copy_rect,
-                "copy-command",
-                "",
-                Some(if recently_copied {
-                    Icon::Check
-                } else {
-                    Icon::Copy
-                }),
-                ButtonStyle::Ghost,
-                true,
-                reduced,
-            )
-            .on_hover_text(if recently_copied {
-                "Copied"
-            } else {
-                "Copy command"
-            });
-            if resp.clicked() {
-                ui.ctx().copy_text(cmd.to_owned());
-                self.last_copy_at = Some(time);
-                copied = true;
-            }
-            let _ = dt;
-            y += chip_h + 14.0;
-        } else {
-            y += 6.0;
-        }
-
+        y += 6.0;
         for line in hint {
             p.text(
                 Pos2::new(cx, y),
@@ -250,10 +148,9 @@ impl Standby {
             );
             y += 17.0;
         }
-        copied
     }
 
-    fn draw_radar(&self, p: &egui::Painter, c: Pos2, time: f64, reduced: bool) {
+    fn draw_radar(p: &egui::Painter, c: Pos2, time: f64, reduced: bool) {
         let r_total = 76.0;
         let r_ring = 54.0;
         let r_inner = 47.0;
@@ -263,7 +160,11 @@ impl Standby {
         p.circle_filled(c, r_total + 8.0, alpha(GREEN, 0.05));
         p.circle_filled(c, r_total, Color32::from_rgb(0x0A, 0x0F, 0x14));
         p.circle_stroke(c, r_total, Stroke::new(1.2_f32, STROKE_STRONG));
-        p.circle_stroke(c, r_total - 1.5, Stroke::new(1.0_f32, Color32::from_white_alpha(8)));
+        p.circle_stroke(
+            c,
+            r_total - 1.5,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(8)),
+        );
 
         // radar well inside the brand ring
         p.circle_filled(c, r_inner, WELL);
@@ -325,10 +226,7 @@ impl Standby {
             Vec2::new(-1.0, 0.0),
         ] {
             p.line_segment(
-                [
-                    c + dir * (r_ring + 9.0),
-                    c + dir * (r_ring + 17.0),
-                ],
+                [c + dir * (r_ring + 9.0), c + dir * (r_ring + 17.0)],
                 Stroke::new(3.4_f32, AMBER),
             );
         }

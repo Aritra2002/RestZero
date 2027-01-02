@@ -103,6 +103,8 @@ mod tests {
             .strip_prefix(BUILD_ID_PREFIX)
             .expect("build ID prefix");
         assert_eq!(hex.len(), 64);
-        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     }
 }

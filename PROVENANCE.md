@@ -55,9 +55,12 @@ project attribution remains with Aritra Naskar.
    `python3 scripts/provenance.py verify` checks every eligible file.
 
 3. **Compiled attribution.** `restzero-core` embeds the author name,
-   GitHub handle, repository, license and build ID. They are printed by
-   `--version` on the engine executables and `restzero-ui`, shown in the
-   dashboard footer/tooltip and window title, and checked by tests.
+   GitHub handle, repository, license and build ID. `--version` prints these
+   details on both desktop executables and the development engines. The
+   dashboard title shows the app name and version. The footer credits
+   `github.com/aritra2002` and `AGPL-3.0-or-later`; its tooltip includes the
+   version and build ID. The author's full name stays in the source, command
+   output and binary metadata.
 
 4. **Build ID.** `core/build.rs` hashes the compiled source tree and embeds
    `dFX-build-v1:<sha256>` into `restzero-core` (and therefore every
@@ -80,14 +83,16 @@ project attribution remains with Aritra Naskar.
    relative POSIX paths, sorted lexicographically. A rebuilt binary from
    edited or stripped source gets a different build ID.
 
-5. **Windows PE version metadata.** The three Windows executables embed
-   `CompanyName`, `LegalCopyright`, `ProductName`, `OriginalFilename`,
-   `FileDescription`, `ProductVersion` and a repository comment in their
-   version resources.
+5. **Windows PE version metadata.** The Windows desktop app and the two
+   optional development binaries embed `CompanyName`, `LegalCopyright`,
+   `ProductName`, `OriginalFilename`, `FileDescription`, `ProductVersion`
+   and a repository comment in their version resources. Only `restzero.exe`
+   is built for the Windows release asset.
 
 6. **Manifest.** `MANIFEST.sha256` records SHA-256 hashes for the source
-   tree and, when present, release binaries. Regenerate after legitimate
-   changes:
+   tree, including documentation and vendored assets, and any release
+   executables present under the two build paths in `RELEASING.md`.
+   Regenerate it after changes, including documentation-only edits:
 
    ```bash
    python3 scripts/make-manifest.py
@@ -110,7 +115,7 @@ Contributor / pull-request check (no release artifacts required):
 
 ```bash
 python3 scripts/provenance.py verify
-cargo test --workspace
+cargo +1.100.1 test --workspace --locked
 ```
 
 Maintainer release check (requires rebuilt binaries and a fresh manifest):
@@ -121,23 +126,26 @@ python3 scripts/make-manifest.py --verify
 ./scripts/verify-provenance.sh --require-binaries
 ```
 
-`make-manifest.py` and `verify-provenance.sh` are the full release gate. They
-are not part of the PR check because `MANIFEST.sha256` records release
-binaries and build IDs, which contributors should not have to rebuild.
+Maintainers run the full release check because `MANIFEST.sha256` includes
+the hashes of the two platform builds. Contributors can run the source
+checks without rebuilding the release executables.
 
 `verify-provenance.sh` also checks existing release binaries for the
 embedded author, GitHub handle, license and a build ID that matches the
 current source tree. Missing binaries are reported as skipped unless
-`--require-binaries` is passed.
+`--require-binaries` is passed. The verifier runs the executable Linux
+build with `--version` and checks the Windows PE metadata directly. On a
+cross-build host, `RESTZERO_LINUX_RUNNER` can specify a single executable
+such as `qemu-x86_64` to run the Linux check. See [Releasing](RELEASING.md).
 
 Tagged GitHub Releases are built from the tagged source tree by
 `.github/workflows/release.yml`. The workflow runs the tests and
 provenance gate, regenerates `MANIFEST.sha256` from the tagged tree and
-built binaries, and publishes Linux and Windows archives together with
-`MANIFEST.sha256` and `SHA256SUMS`. Every release binary therefore carries
-the same `dFX-build-v1:…` ID as the tagged source tree; the version shown by
-`--version`, the dashboard, and PE metadata comes from the same tag.
-See `RELEASING.md` for the release procedure.
+built binaries, and publishes one executable for each platform together
+with `MANIFEST.sha256` and `SHA256SUMS`. The latter covers both downloads
+under their release filenames and the manifest itself. Each binary carries
+the `dFX-build-v1:…` ID of the tagged source tree. The workflow checks the
+tag against the workspace version, changelog and Windows version resources.
 
 The embedded comments and tokens are **not copy protection** and cannot
 prevent a determined person with a copy of the source from deleting

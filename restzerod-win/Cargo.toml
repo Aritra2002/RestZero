@@ -31,7 +31,7 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
-vigem-client = "0.1"
+vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 winapi = { version = "0.3", features = [
     "xinput",
     "shellapi",
@@ -47,7 +47,6 @@ winapi = { version = "0.3", features = [
     "processenv",
     "errhandlingapi",
 ] }
-# One-file app: the dashboard runs in-process (engine talks to it over the
-# local status API exactly as when it is a separate .exe).
+# One-file app: the dashboard shares the controller bridge in-process.
 restzero-ui = { path = "../ui" }
 eframe = "0.29"

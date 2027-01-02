@@ -95,7 +95,10 @@ mod tests {
     fn full_deflection_preserved() {
         // drifted center: positive side is the short side (0.9 headroom)
         let cal = AxisCal::from_center(0.1);
-        assert!((cal.apply(1.0) - 1.0).abs() < 1e-9, "short side must reach 1.0");
+        assert!(
+            (cal.apply(1.0) - 1.0).abs() < 1e-9,
+            "short side must reach 1.0"
+        );
         // negative side saturates at -1 (clipped), never beyond
         assert_eq!(cal.apply(-1.0), -1.0);
     }

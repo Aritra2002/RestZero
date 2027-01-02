@@ -9,7 +9,7 @@ edition.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "RestZero desktop viewer: stick circles, drift graph, calibrate controls"
+description = "RestZero desktop calibration, diagnostics and controller profiles"
 
 [lib]
 name = "restzero_ui"
@@ -21,16 +21,22 @@ path = "src/main.rs"
 
 [dependencies]
 restzero-core = { path = "../core" }
+ctrlc = { version = "3", features = ["termination"] }
 eframe = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Local-only HTTP; TLS features disabled (we never leave 127.0.0.1) —
-# also keeps the Windows cross-build free of ring/OpenSSL.
-ureq = { version = "2", default-features = false }
+# Local development API and opt-in GitHub Release checks over HTTPS.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Linux only: embed the fix engine so `restzero-ui` is a single,
 # double-clickable binary. On Windows, `restzero.exe` (restzerod-win)
 # starts the engine in-process instead.
 [target.'cfg(not(windows))'.dependencies]
 restzerod = { path = "../daemon" }
-ctrlc = "3"
+zbus = "4.4"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = [
+    "winuser", "shellapi", "winreg", "libloaderapi", "winbase", "winnt",
+    "errhandlingapi", "handleapi", "processthreadsapi", "synchapi", "commctrl", "tlhelp32",
+] }

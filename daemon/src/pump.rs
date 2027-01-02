@@ -2,977 +2,390 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-141c15dabffb0bbd
 
-//! The pump: grab physical pad → read frames → correct sticks → emit to the
-//! uinput virtual pad. Feeds the [`AutoSampler`] and persists profiles.
-//!
-//! Frame protocol: physical events are buffered until `SYN_REPORT`. Stick
-//! axes are *not* forwarded raw — instead, once the full frame's raw state
-//! is known, both axes of each moved stick are emitted corrected (the radial
-//! deadzone couples X/Y, so a change in either re-emits both). Everything
-//! else (buttons, triggers, hat) passes through untouched.
+//! One input source, one correction pipeline, and an optional uinput target.
+//! Each SYN_REPORT (or a quiet 16 ms tick) advances learning exactly once.
 
 use std::collections::HashSet;
 use std::io;
-use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use restzero_core::{
-    device_key, profile as profile_store, throw, AutoConfig, AutoEvent, AutoSampler, AxisRange,
-    Deadzone, HeldGate, Profile, RestConfig, StickCal, StickProfile, TriggerCal, TriggerGuard,
-};
 use evdev::{
-    AbsoluteAxisType, Device, EventType, InputEvent, InputEventKind, Key, Synchronization,
+    AbsoluteAxisType as Axis, AttributeSetRef, Device, EventType, InputEvent, InputEventKind, Key,
+    Synchronization,
 };
+use restzero_core::controller::{Controller, Sample};
+use restzero_core::status::{Output, Shared};
+use restzero_core::{profile, AxisRange};
 
-use crate::virtual_pad::VirtualPad;
+use crate::{device, virtual_pad::VirtualPad};
 
-const POLL_MS: i32 = 100;
-/// Corrected trigger deflection above which we count "button held" —
-/// blocks *stick* auto-recalibration so a trigger pull is never mistaken
-/// for stick rest. Trigger rest learning has its own drift-range and
-/// stability rules in [`TriggerCal`], so a drift-corrected trigger reading
-/// near zero never blocks sampling.
-const TRIGGER_HELD_DEFL: f64 = 0.25;
-
-/// True when a trigger's corrected deflection counts as a genuine held
-/// pull (blocks *stick* sampling). Evaluated after rest-drift correction so
-/// trigger drift never masquerades as a held trigger.
-fn trigger_held(cal: &TriggerCal, guard: &TriggerGuard) -> bool {
-    cal.apply(guard.current()) > TRIGGER_HELD_DEFL
-}
-
-/// True when any corrected stick or trigger output differs from what was
-/// last emitted to the virtual pad. Auto-calibration can change the
-/// corrected state while raw input stays still, so comparing against the
-/// last sent outputs decides whether a fresh corrected frame is needed.
-fn outputs_changed(
-    emitted_sticks: [Option<(i32, i32)>; 2],
-    emitted_trigs: [Option<i32>; 2],
-    sticks: [(i32, i32); 2],
-    trigs: [i32; 2],
-) -> bool {
-    emitted_sticks[0] != Some(sticks[0])
-        || emitted_sticks[1] != Some(sticks[1])
-        || emitted_trigs[0] != Some(trigs[0])
-        || emitted_trigs[1] != Some(trigs[1])
-}
-
-/// One stick's full correction pipeline state.
-struct Stick {
-    x_code: AbsoluteAxisType,
-    y_code: AbsoluteAxisType,
-    range_x: AxisRange,
-    range_y: AxisRange,
-    /// Last raw normalized position (pre-correction), `[-1, 1]`.
-    raw: (f64, f64),
-    cal: StickCal,
-    dz: Deadzone,
-    sampler: AutoSampler,
-    /// Learned full-scale throw per direction `[X+, X−, Y+, Y−]` (see
-    /// [`throw`]); `0` = unlearned → passthrough.
-    throw: throw::ThrowLearner,
-    /// A stick axis changed since the last emitted frame.
-    dirty: bool,
-}
-
-impl Stick {
-    fn new(x_code: AbsoluteAxisType, y_code: AbsoluteAxisType, dev: &Device, deadzone: f64) -> io::Result<Self> {
-        let abs = dev.get_abs_state()?;
-        let gi = |c: AbsoluteAxisType| abs[c.0 as usize];
-        Ok(Self {
-            x_code,
-            y_code,
-            range_x: AxisRange::new(gi(x_code).minimum as f64, gi(x_code).maximum as f64),
-            range_y: AxisRange::new(gi(y_code).minimum as f64, gi(y_code).maximum as f64),
-            raw: (0.0, 0.0),
-            cal: StickCal::default(),
-            dz: Deadzone::new(deadzone),
-            sampler: AutoSampler::new(AutoConfig::default(), RestConfig::default()),
-            throw: throw::ThrowLearner::from_profile([0.0; 4]),
-            dirty: false,
-        })
-    }
-
-    /// Corrected normalized output, from current raw state.
-    fn out_norm(&self) -> (f64, f64) {
-        let (cx, cy) = self.cal.apply(self.raw.0, self.raw.1);
-        let gx = self.throw.scale(cx, 0);
-        let gy = self.throw.scale(cy, 1);
-        self.dz.apply(gx, gy)
-    }
-
-    /// Corrected position in raw device units, with optional D-pad rescue
-    /// overrides applied to the output only.
-    fn correct_units(&self, override_x: Option<f64>, override_y: Option<f64>) -> (i32, i32) {
-        let (dx, dy) = self.out_norm();
-        let dx = override_x.unwrap_or(dx);
-        let dy = override_y.unwrap_or(dy);
-        (
-            self.range_x.from_norm(dx).round() as i32,
-            self.range_y.from_norm(dy).round() as i32,
-        )
-    }
-
-    fn set_axis(&mut self, code: AbsoluteAxisType, value: i32) {
-        let n = if code == self.x_code {
-            self.range_x.to_norm(value as f64)
-        } else {
-            self.range_y.to_norm(value as f64)
-        };
-        if code == self.x_code {
-            self.raw.0 = n;
-        } else {
-            self.raw.1 = n;
-        }
-        // Full-scale learning happens once per frame in
-        // `events_for_frame`, when both axes are current.
-        self.dirty = true;
-    }
-
-    /// Feed the sampler with the current raw state; on a committed center
-    /// update, apply it to the calibrator and return the new center.
-    fn tick_sampler(&mut self, now_ms: u64, buttons: bool) -> Option<(f64, f64)> {
-        match self.sampler.push(now_ms, self.raw, buttons) {
-            AutoEvent::Updated { new, .. } => {
-                self.cal = StickCal::from_centers(new.0, new.1);
-                Some(new)
-            }
-            _ => None,
-        }
-    }
-
-    fn events_for_frame(
-        &mut self,
-        override_x: Option<f64>,
-        override_y: Option<f64>,
-    ) -> [InputEvent; 2] {
-        // (Full-scale throw learning happens once per pump tick in
-        // `Pump::feed_samplers`, so it also sees a held-still stick while
-        // idle polls repeat the same position — see `feed_samplers`.)
-        let (vx, vy) = self.correct_units(override_x, override_y);
-        self.dirty = false;
-        [
-            InputEvent::new_now(EventType::ABSOLUTE, self.x_code.0, vx),
-            InputEvent::new_now(EventType::ABSOLUTE, self.y_code.0, vy),
-        ]
-    }
-}
-
-/// Live state for logging and the phase-4 dashboard.
-pub struct PumpStats {
-    pub device_name: String,
-    pub virtual_node: String,
-    pub left_raw: (f64, f64),
-    pub right_raw: (f64, f64),
-    pub left_out: (f64, f64),
-    pub right_out: (f64, f64),
-    pub left_center: (f64, f64),
-    pub right_center: (f64, f64),
-    pub frames: u64,
-}
-
-pub struct Pump {
-    left: Stick,
-    right: Stick,
-    /// Trigger axes: rest-drift corrected, then forwarded; also counted as
-    /// "held" for stick rest detection while actually pulled.
-    trig_codes: [AbsoluteAxisType; 2],
-    trig_ranges: [AxisRange; 2],
-    /// Rest-drift correction per trigger (learned, persisted).
-    trig_cal: [TriggerCal; 2],
-    /// Learned full-pull throw per trigger (rest-corrected space; see
-    /// [`throw`]); `0` = unlearned → passthrough.
-    trig_throw: [throw::TriggerThrow; 2],
-    /// Glitch filter per trigger: bridges transient dropouts and smooths
-    /// jitter from a worn trigger pot / flaky link.
-    trig_guard: [TriggerGuard; 2],
-    /// Debounce for "trigger held" gating so a one-frame sensor spike does
-    /// not reset the stick rest hold.
-    trig_held: [HeldGate; 2],
-    /// Latest raw trigger values in device units (for seeding/Stats).
-    trig_units: [i32; 2],
+struct Pump {
+    controller: Controller,
+    axes: [Axis; 6],
+    ranges: [AxisRange; 6],
+    values: [i32; 6],
+    hat: [i8; 2],
     pressed: HashSet<Key>,
-    /// Latest D-pad hat values (-1/0/+1); pads may report the D-pad as
-    /// ABS_HAT0X/Y, as BTN_DPAD_* keys, or both.
-    hat_x: i8,
-    hat_y: i8,
-    /// D-pad or rescue state changed; re-emit corrected stick axes on the
-    /// next frame even if the physical stick didn't move.
-    rescue_dirty: bool,
-    /// Last corrected values actually sent to the virtual pad, per stick
-    /// and per trigger. Auto-calibration can change the corrected output
-    /// while raw input stays unchanged; comparing against this tells the
-    /// pump when a fresh corrected frame must be emitted.
-    emitted_sticks: [Option<(i32, i32)>; 2],
-    emitted_trigs: [Option<i32>; 2],
-    profile: Profile,
-    config_dir: PathBuf,
-    start: Instant,
-    frame_buf: Vec<InputEvent>,
-    pub stats: PumpStats,
-    /// Shared state with the status server (None = no server attached).
-    shared: Option<Arc<crate::status::Shared>>,
+    passthrough: Vec<InputEvent>,
+    emitted: Option<[i32; 6]>,
 }
 
 impl Pump {
-    /// Build pump state for a freshly-opened (not yet grabbed) device.
-    pub fn new(
-        dev: &Device,
-        name: &str,
-        vid: u16,
-        pid: u16,
-        uniq: &str,
-        config_dir: PathBuf,
-        deadzone_override: f64,
-    ) -> io::Result<Self> {
-        let key = device_key(vid, pid, uniq);
-        let profile = profile_store::load(&config_dir, &key)?.unwrap_or_else(|| Profile::new(key));
-
-        let mut left = Stick::new(
-            AbsoluteAxisType::ABS_X,
-            AbsoluteAxisType::ABS_Y,
-            dev,
-            profile.left.deadzone,
-        )?;
-        let mut right = Stick::new(
-            AbsoluteAxisType::ABS_RX,
-            AbsoluteAxisType::ABS_RY,
-            dev,
-            profile.right.deadzone,
-        )?;
-        if deadzone_override > 0.0 {
-            left.dz = Deadzone::new(deadzone_override);
-            right.dz = Deadzone::new(deadzone_override);
+    fn new(controller: Controller, axes: [Axis; 6], ranges: [AxisRange; 6]) -> Self {
+        Self {
+            controller,
+            axes,
+            ranges,
+            values: [0; 6],
+            hat: [0; 2],
+            pressed: HashSet::new(),
+            passthrough: Vec::new(),
+            emitted: None,
         }
-        left.cal = StickCal::from_centers(profile.left.center.0, profile.left.center.1);
-        right.cal = StickCal::from_centers(profile.right.center.0, profile.right.center.1);
-        left.sampler.set_center(profile.left.center);
-        right.sampler.set_center(profile.right.center);
-        left.throw = throw::ThrowLearner::from_profile(profile.left.full_scale);
-        right.throw = throw::ThrowLearner::from_profile(profile.right.full_scale);
-        let initial_centers = (profile.left.center, profile.right.center);
+    }
 
-        // Seed current raw positions from the kernel's cached abs state so
-        // the first emitted frame is already corrected.
+    fn open(dev: &Device, key: String, deadzone: f64) -> io::Result<Self> {
+        let mut controller = Controller::load(profile::default_dir(), key, true)?;
+        controller.set_deadzone(deadzone);
+        controller.set_supported_buttons(Some(supported_buttons(
+            dev.supported_keys().unwrap_or_default(),
+            dev.supported_absolute_axes().unwrap_or_default(),
+        )));
+        let axes = device::axes(dev)?;
         let abs = dev.get_abs_state()?;
-        left.set_axis(AbsoluteAxisType::ABS_X, abs[AbsoluteAxisType::ABS_X.0 as usize].value);
-        left.set_axis(AbsoluteAxisType::ABS_Y, abs[AbsoluteAxisType::ABS_Y.0 as usize].value);
-        right.set_axis(AbsoluteAxisType::ABS_RX, abs[AbsoluteAxisType::ABS_RX.0 as usize].value);
-        right.set_axis(AbsoluteAxisType::ABS_RY, abs[AbsoluteAxisType::ABS_RY.0 as usize].value);
-        left.dirty = false;
-        right.dirty = false;
+        let ranges = axes.map(|axis| {
+            let a = abs[axis.0 as usize];
+            AxisRange::new(a.minimum as f64, a.maximum as f64)
+        });
+        let mut pump = Self::new(controller, axes, ranges);
+        pump.values = axes.map(|axis| abs[axis.0 as usize].value);
+        pump.hat = [Axis::ABS_HAT0X, Axis::ABS_HAT0Y]
+            .map(|axis| abs[axis.0 as usize].value.signum() as i8);
+        pump.pressed = dev.get_key_state()?.iter().collect();
+        pump.sample(0);
+        Ok(pump)
+    }
 
-        let trig_codes = [AbsoluteAxisType::ABS_Z, AbsoluteAxisType::ABS_RZ];
-        let trig_ranges = [
-            AxisRange::new(
-                abs[trig_codes[0].0 as usize].minimum as f64,
-                abs[trig_codes[0].0 as usize].maximum as f64,
-            ),
-            AxisRange::new(
-                abs[trig_codes[1].0 as usize].minimum as f64,
-                abs[trig_codes[1].0 as usize].maximum as f64,
-            ),
-        ];
-        let trig_defl = [
-            trig_ranges[0].to_deflection(abs[trig_codes[0].0 as usize].value as f64),
-            trig_ranges[1].to_deflection(abs[trig_codes[1].0 as usize].value as f64),
-        ];
-        // Restore learned rest baselines (or start learning from the
-        // current released position right away).
-        let mut trig_cal = [
-            TriggerCal::new(profile.triggers.0),
-            TriggerCal::new(profile.triggers.1),
-        ];
-        for i in 0..2 {
-            trig_cal[i].observe(0, trig_defl[i]);
+    fn ingest(&mut self, e: InputEvent) -> bool {
+        match e.kind() {
+            InputEventKind::Synchronization(Synchronization::SYN_REPORT) => return true,
+            InputEventKind::AbsAxis(a) => {
+                if let Some(i) = self.axes.iter().position(|axis| a == *axis) {
+                    self.values[i] = e.value();
+                    return false;
+                }
+                if let Some(i) = [Axis::ABS_HAT0X, Axis::ABS_HAT0Y]
+                    .iter()
+                    .position(|axis| a == *axis)
+                {
+                    self.hat[i] = e.value().signum() as i8;
+                }
+            }
+            InputEventKind::Key(k) => {
+                if e.value() == 0 {
+                    self.pressed.remove(&k);
+                } else {
+                    self.pressed.insert(k);
+                }
+            }
+            InputEventKind::Switch(_) => {}
+            _ => return false,
         }
-        let trig_throw = [
-            throw::TriggerThrow::new(profile.trigger_full.0),
-            throw::TriggerThrow::new(profile.trigger_full.1),
-        ];
-        // Seed the glitch guards from the kernel's cached state so the
-        // first filtered sample equals the true current position.
-        let mut trig_guard = [TriggerGuard::new(), TriggerGuard::new()];
-        for i in 0..2 {
-            trig_guard[i].filter(trig_defl[i], 0);
-        }
-        let trig_units = [
-            abs[trig_codes[0].0 as usize].value,
-            abs[trig_codes[1].0 as usize].value,
-        ];
-        // Seed the D-pad (hat or keys) and held-key state from the kernel so
-        // a rescue active at startup is applied immediately.
-        let hat_x = abs[AbsoluteAxisType::ABS_HAT0X.0 as usize].value.signum() as i8;
-        let hat_y = abs[AbsoluteAxisType::ABS_HAT0Y.0 as usize].value.signum() as i8;
-        let pressed: HashSet<Key> = dev
-            .get_key_state()
-            .map(|state| state.iter().collect())
-            .unwrap_or_default();
+        self.passthrough.push(e);
+        false
+    }
 
-        Ok(Self {
-            left,
-            right,
-            trig_codes,
-            trig_ranges,
-            trig_cal,
-            trig_throw,
-            trig_guard,
-            trig_held: [HeldGate::new(), HeldGate::new()],
-            trig_units,
-            pressed,
-            hat_x,
-            hat_y,
-            rescue_dirty: false,
-            emitted_sticks: [None, None],
-            emitted_trigs: [None, None],
-            profile,
-            config_dir,
-            start: Instant::now(),
-            frame_buf: Vec::with_capacity(32),
-            stats: PumpStats {
-                device_name: name.to_string(),
-                virtual_node: String::new(),
-                left_raw: (0.0, 0.0),
-                right_raw: (0.0, 0.0),
-                left_out: (0.0, 0.0),
-                right_out: (0.0, 0.0),
-                left_center: initial_centers.0,
-                right_center: initial_centers.1,
-                frames: 0,
+    fn sample(&mut self, ms: u64) {
+        let norm = |i: usize| self.ranges[i].to_norm(self.values[i] as f64);
+        let mut buttons = xinput_buttons(&self.pressed, self.hat[0], self.hat[1]);
+        // Extra physical keys (Guide, paddles etc.) still block rest learning.
+        if buttons == 0 && !self.pressed.is_empty() {
+            buttons = 1 << 16;
+        }
+        self.controller.push(
+            Sample {
+                buttons,
+                sticks: [[norm(0), norm(1)], [norm(2), norm(3)]],
+                triggers: [4, 5].map(|i| self.ranges[i].to_deflection(self.values[i] as f64)),
             },
-            shared: None,
+            ms,
+        );
+    }
+
+    fn units(&self) -> [i32; 6] {
+        let s = self.controller.output();
+        std::array::from_fn(|i| {
+            let r = self.ranges[i];
+            if i < 4 {
+                (r.from_norm(s.sticks[i / 2][i % 2]) + 0.5).floor() as i32
+            } else {
+                (r.min + s.triggers[i - 4] * (r.max - r.min)).round() as i32
+            }
         })
     }
 
-    /// Connect this pump to the status server's shared state.
-    pub fn attach_shared(&mut self, shared: Arc<crate::status::Shared>) {
-        self.shared = Some(shared);
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
-    }
-
-    fn buttons_held(&mut self, now_ms: u64) -> bool {
-        let mut trig = false;
-        for i in 0..2 {
-            let pulled = trigger_held(&self.trig_cal[i], &self.trig_guard[i]);
-            if self.trig_held[i].update(now_ms, pulled) {
-                trig = true;
+    fn events(&mut self) -> Vec<InputEvent> {
+        let mut events = std::mem::take(&mut self.passthrough);
+        for (i, v) in self.units().into_iter().enumerate() {
+            if self.emitted.is_none_or(|last| last[i] != v) {
+                events.push(InputEvent::new_now(EventType::ABSOLUTE, self.axes[i].0, v));
             }
         }
-        !self.pressed.is_empty() || trig
+        events
     }
 
-    /// One D-pad axis from hat and key state: negative only → −1,
-    /// positive only → +1, neither/both → none (same as XInput rescue).
-    fn dpad_dir(hat: i8, neg: bool, pos: bool) -> Option<f64> {
-        if hat < 0 {
-            Some(-1.0)
-        } else if hat > 0 {
-            Some(1.0)
-        } else {
-            match (neg, pos) {
-                (true, false) => Some(-1.0),
-                (false, true) => Some(1.0),
-                _ => None,
-            }
-        }
-    }
-
-    fn dpad_x_dir(&self) -> Option<f64> {
-        Self::dpad_dir(
-            self.hat_x,
-            self.pressed.contains(&Key::BTN_DPAD_LEFT),
-            self.pressed.contains(&Key::BTN_DPAD_RIGHT),
-        )
-    }
-
-    fn dpad_y_dir(&self) -> Option<f64> {
-        Self::dpad_dir(
-            self.hat_y,
-            self.pressed.contains(&Key::BTN_DPAD_DOWN),
-            self.pressed.contains(&Key::BTN_DPAD_UP),
-        )
-    }
-
-    /// D-pad overrides for output axes whose rescue is enabled. `None`
-    /// leaves the stick's own corrected output alone (rescue off, D-pad
-    /// neutral, or conflicting D-pad directions).
-    fn rescue_overrides(&self) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-        let dx = self.dpad_x_dir();
-        let dy = self.dpad_y_dir();
-        (
-            if self.profile.rescue_lx { dx } else { None },
-            if self.profile.rescue_ly { dy } else { None },
-            if self.profile.rescue_rx { dx } else { None },
-            if self.profile.rescue_ry { dy } else { None },
-        )
-    }
-
-    fn xinput_buttons(&self) -> u32 {
-        xinput_buttons(&self.pressed, self.hat_x, self.hat_y)
-    }
-
-    fn rescue_changed(&mut self, label: &str, on: bool) {
-        self.rescue_dirty = true;
-        if let Err(e) = profile_store::save(&self.config_dir, &self.profile) {
-            eprintln!("RestZero: profile save failed: {e}");
-        }
-        eprintln!(
-            "RestZero: {label} D-pad rescue {}",
-            if on { "ON" } else { "OFF" }
-        );
-    }
-
-    /// Persist current centers/deadzones/full-scale throws to the profile.
-    fn save_profile(&mut self) {
-        self.profile.left = StickProfile {
-            center: self.left.sampler.center(),
-            deadzone: self.left.dz.radius,
-            full_scale: self.left.throw.values(),
-        };
-        self.profile.right = StickProfile {
-            center: self.right.sampler.center(),
-            deadzone: self.right.dz.radius,
-            full_scale: self.right.throw.values(),
-        };
-        self.profile.triggers = (self.trig_cal[0].rest(), self.trig_cal[1].rest());
-        self.profile.trigger_full = (self.trig_throw[0].values(), self.trig_throw[1].values());
-        if let Err(e) = profile_store::save(&self.config_dir, &self.profile) {
-            eprintln!("RestZero: profile save failed: {e}");
-        }
-    }
-
-    /// Corrected device units for one trigger, after rest-drift and
-    /// full-pull throw correction.
-    fn trigger_units(&self, i: usize) -> i32 {
-        let defl = self.trig_cal[i].apply(self.trig_guard[i].current());
-        let fixed = throw::scale_trigger(defl, self.trig_throw[i].values());
-        (self.trig_ranges[i].min
-            + fixed * (self.trig_ranges[i].max - self.trig_ranges[i].min))
-            .round() as i32
-    }
-
-    /// Current corrected state for both sticks and both triggers.
-    fn current_outputs(&self) -> ([(i32, i32); 2], [i32; 2]) {
-        let (lox, loy, rox, roy) = self.rescue_overrides();
-        let l = self.left.correct_units(lox, loy);
-        let r = self.right.correct_units(rox, roy);
-        (
-            [l, r],
-            [self.trigger_units(0), self.trigger_units(1)],
-        )
-    }
-
-    /// Corrected initial values for the stick and trigger axes, for seeding
-    /// the uinput device's cached state (so readers never see raw drift).
-    pub fn seed_values(&self) -> Vec<(u16, i32)> {
-        let (sticks, trigs) = self.current_outputs();
-        vec![
-            (self.left.x_code.0, sticks[0].0),
-            (self.left.y_code.0, sticks[0].1),
-            (self.right.x_code.0, sticks[1].0),
-            (self.right.y_code.0, sticks[1].1),
-            (self.trig_codes[0].0, trigs[0]),
-            (self.trig_codes[1].0, trigs[1]),
-        ]
-    }
-
-    /// Push the full corrected state (both sticks and both triggers) to the
-    /// virtual pad with a SYN_REPORT.
-    fn emit_current(&mut self, pad: &mut VirtualPad) -> io::Result<()> {
-        let (sticks, trigs) = self.current_outputs();
-        let mut evs = Vec::with_capacity(7);
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.left.x_code.0,
-            sticks[0].0,
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.left.y_code.0,
-            sticks[0].1,
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.right.x_code.0,
-            sticks[1].0,
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.right.y_code.0,
-            sticks[1].1,
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.trig_codes[0].0,
-            trigs[0],
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::ABSOLUTE,
-            self.trig_codes[1].0,
-            trigs[1],
-        ));
-        evs.push(InputEvent::new_now(
-            EventType::SYNCHRONIZATION,
-            Synchronization::SYN_REPORT.0,
-            0,
-        ));
-        pad.emit(&evs)?;
-        self.left.dirty = false;
-        self.right.dirty = false;
-        self.rescue_dirty = false;
-        self.emitted_sticks = [Some(sticks[0]), Some(sticks[1])];
-        self.emitted_trigs = [Some(trigs[0]), Some(trigs[1])];
-        self.update_out_stats();
-        Ok(())
-    }
-
-    /// Emit a fresh corrected frame when the output no longer matches what
-    /// was last sent — e.g. auto-calibration committed or drift cleared
-    /// while the physical raw state (and thus evdev event stream) was still.
-    fn emit_if_changed(&mut self, pad: &mut Option<VirtualPad>) -> io::Result<()> {
-        let (sticks, trigs) = self.current_outputs();
-        if outputs_changed(
-            self.emitted_sticks,
-            self.emitted_trigs,
-            sticks,
-            trigs,
-        ) {
-            if let Some(p) = pad.as_mut() {
-                self.emit_current(p)?;
-            } else {
-                self.emitted_sticks = [Some(sticks[0]), Some(sticks[1])];
-                self.emitted_trigs = [Some(trigs[0]), Some(trigs[1])];
-            }
+    fn emit(&mut self, pad: &mut VirtualPad) -> io::Result<()> {
+        let mut events = self.events();
+        if !events.is_empty() {
+            pad.emit(&events)?; // evdev appends SYN_REPORT
+            self.emitted = Some(self.units());
+            events.clear();
+            self.passthrough = events;
         }
         Ok(())
     }
 
-    /// Emit the initial corrected state so games never see the raw drift.
-    pub fn emit_initial(&mut self, pad: &mut Option<VirtualPad>) -> io::Result<()> {
-        if let Some(p) = pad.as_mut() {
-            self.emit_current(p)?;
-        } else {
-            self.update_out_stats();
-        }
-        Ok(())
-    }
-
-    /// Dry-run helpers: ingest events without emitting, then feed samplers.
-    pub fn ingest_only(&mut self, events: Vec<InputEvent>) {
-        let mut none = None;
-        if let Err(e) = self.handle_events(events, &mut none) {
-            eprintln!("RestZero: ingest error: {e}");
-        }
-    }
-
-    pub fn feed_public(&mut self) {
-        self.feed_samplers();
-    }
-
-    /// Run until the device errors out or `shutdown` is set.
-    pub fn run(        &mut self,
-        dev: &mut Device,
-        pad: &mut Option<VirtualPad>,
-        shutdown: &Arc<AtomicBool>,
-    ) -> io::Result<()> {
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                self.save_profile();
-                return Ok(());
-            }
-            if poll_readable(dev, POLL_MS)? {
-                let events: Vec<InputEvent> = dev.fetch_events()?.collect();
-                self.handle_events(events, pad)?;
-            }
-            // A perfectly still stick emits no events, but rest detection
-            // needs a continuous sample stream — feed on idle polls too.
-            self.feed_samplers();
-            // Calibration or drift learning can change the corrected output
-            // while raw input is unchanged; push the fresh frame so games
-            // never keep seeing the stale pre-calibration values.
-            self.emit_if_changed(pad)?;
-        }
-    }
-
-    fn handle_events(
-        &mut self,
-        events: Vec<InputEvent>,
-        pad: &mut Option<VirtualPad>,
-    ) -> io::Result<()> {
-        for ev in events {
-            match ev.kind() {
-                InputEventKind::Synchronization(Synchronization::SYN_REPORT) => {
-                    self.flush_frame(pad)?;
-                }
-                InputEventKind::AbsAxis(ax) => {
-                    if ax == AbsoluteAxisType::ABS_HAT0X {
-                        let v = ev.value().signum() as i8;
-                        if v != self.hat_x {
-                            self.hat_x = v;
-                            self.rescue_dirty = true;
-                        }
-                        self.frame_buf.push(ev);
-                    } else if ax == AbsoluteAxisType::ABS_HAT0Y {
-                        let v = ev.value().signum() as i8;
-                        if v != self.hat_y {
-                            self.hat_y = v;
-                            self.rescue_dirty = true;
-                        }
-                        self.frame_buf.push(ev);
-                    } else if ax == self.left.x_code || ax == self.left.y_code {
-                        self.left.set_axis(ax, ev.value());
-                    } else if ax == self.right.x_code || ax == self.right.y_code {
-                        self.right.set_axis(ax, ev.value());
-                    } else if let Some(i) = self.trig_codes.iter().position(|&c| c == ax) {
-                        // Learn rest while released, then rewrite the value
-                        // so drift never reaches games. The glitch guard
-                        // runs FIRST: momentary dropouts and jitter from a
-                        // worn trigger pot never reach the learners or the
-                        // game (the dashboard still shows true raw).
-                        let now = self.now_ms();
-                        self.trig_units[i] = ev.value();
-                        let defl = self.trig_guard[i]
-                            .filter(self.trig_ranges[i].to_deflection(ev.value() as f64), now);
-                        self.trig_cal[i].observe(now, defl);
-                        self.trig_throw[i].observe(self.trig_cal[i].apply(defl));
-                        let fixed = throw::scale_trigger(
-                            self.trig_cal[i].apply(defl),
-                            self.trig_throw[i].values(),
-                        );
-                        let out_raw = (self.trig_ranges[i].min
-                            + fixed * (self.trig_ranges[i].max - self.trig_ranges[i].min))
-                            .round() as i32;
-                        if out_raw != ev.value() {
-                            self.frame_buf
-                                .push(InputEvent::new_now(ev.event_type(), ax.0, out_raw));
-                        } else {
-                            self.frame_buf.push(ev);
-                        }
-                    } else {
-                        // hat etc. — pass through
-                        self.frame_buf.push(ev);
-                    }
-                }
-                InputEventKind::Key(k) => {
-                    let down = ev.value() != 0;
-                    let changed = if down {
-                        self.pressed.insert(k)
-                    } else {
-                        self.pressed.remove(&k)
-                    };
-                    if changed && is_dpad_key(k) {
-                        self.rescue_dirty = true;
-                    }
-                    self.frame_buf.push(ev);
-                }
-                _ => self.frame_buf.push(ev),
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_frame(&mut self, pad: &mut Option<VirtualPad>) -> io::Result<()> {
-        let buf = std::mem::take(&mut self.frame_buf);
-        let mut out = Vec::with_capacity(buf.len() + 6);
-
-        // Corrected sticks first (order within a frame is irrelevant to
-        // consumers; they apply state at SYN_REPORT).
-        let (lox, loy, rox, roy) = self.rescue_overrides();
-        let emit_left = self.left.dirty || self.rescue_dirty;
-        let emit_right = self.right.dirty || self.rescue_dirty;
-        if emit_left {
-            let ev = self.left.events_for_frame(lox, loy);
-            out.extend_from_slice(&ev);
-        }
-        if emit_right {
-            let ev = self.right.events_for_frame(rox, roy);
-            out.extend_from_slice(&ev);
-        }
-        self.rescue_dirty = false;
-        let trig_emitted = [
-            buf.iter().any(|e| {
-                matches!(e.kind(), InputEventKind::AbsAxis(ax) if ax == self.trig_codes[0])
-            }),
-            buf.iter().any(|e| {
-                matches!(e.kind(), InputEventKind::AbsAxis(ax) if ax == self.trig_codes[1])
-            }),
-        ];
-        out.extend(buf);
-        out.push(InputEvent::new_now(
-            EventType::SYNCHRONIZATION,
-            Synchronization::SYN_REPORT.0,
-            0,
-        ));
-
-        if let Some(p) = pad.as_mut() {
-            p.emit(&out)?;
-            // Record exactly what this frame sent, before `feed_samplers`
-            // below possibly commits a new calibration state.
-            let (sticks, trigs) = self.current_outputs();
-            if emit_left {
-                self.emitted_sticks[0] = Some(sticks[0]);
-            }
-            if emit_right {
-                self.emitted_sticks[1] = Some(sticks[1]);
-            }
-            if trig_emitted[0] {
-                self.emitted_trigs[0] = Some(trigs[0]);
-            }
-            if trig_emitted[1] {
-                self.emitted_trigs[1] = Some(trigs[1]);
-            }
-        }
-        self.stats.frames += 1;
-        self.update_out_stats();
-        self.feed_samplers();
-        Ok(())
-    }
-
-    /// Feed both samplers; apply UI commands; publish status; persist the
-    /// profile when a center commits or a trigger baseline moves.
-    fn feed_samplers(&mut self) {
-        // 1. UI commands first, so their effect lands in this same snapshot.
-        if let Some(shared) = &self.shared {
-            let cmd = shared.take_commands();
-            if cmd.recalibrate {
-                self.force_recenter();
-            }
-            if cmd.reset {
-                self.reset_profile();
-            }
-            if cmd.rescue_lx_toggle {
-                self.profile.rescue_lx = !self.profile.rescue_lx;
-                let on = self.profile.rescue_lx;
-                self.rescue_changed("left-stick X", on);
-            }
-            if cmd.rescue_ly_toggle {
-                self.profile.rescue_ly = !self.profile.rescue_ly;
-                let on = self.profile.rescue_ly;
-                self.rescue_changed("left-stick Y", on);
-            }
-            if cmd.rescue_rx_toggle {
-                self.profile.rescue_rx = !self.profile.rescue_rx;
-                let on = self.profile.rescue_rx;
-                self.rescue_changed("right-stick X", on);
-            }
-            if cmd.rescue_ry_toggle {
-                self.profile.rescue_ry = !self.profile.rescue_ry;
-                let on = self.profile.rescue_ry;
-                self.rescue_changed("right-stick Y", on);
-            }
-        }
-
-        let now = self.now_ms();
-        // Triggers drift even when no events fire — keep learning from the
-        // current released position on idle polls too, in any amount and
-        // whether drift is growing, changing, or clearing. [`TriggerCal`]
-        // has its own pull rejection/stability rules, so this is not gated
-        // by global button state or the old 25% held threshold. Firm pulls
-        // recorded anywhere also grow the learned full-pull throw. The idle
-        // feed also advances the glitch guard's clock, so a collapse that
-        // starts between events is still bridged for its hold window.
-        for i in 0..2 {
-            let defl = self.trig_guard[i].filter(
-                self.trig_ranges[i].to_deflection(self.trig_units[i] as f64),
-                now,
+    fn attach(&mut self, dev: &mut Device) -> io::Result<VirtualPad> {
+        dev.grab()
+            .map_err(|e| io::Error::new(e.kind(), format!("Physical controller is in use: {e}")))?;
+        let units = self.units();
+        let seed: Vec<_> = self
+            .axes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.0, units[i]))
+            .collect();
+        let result = VirtualPad::clone_from(dev, &seed).and_then(|mut pad| {
+            self.emitted = None;
+            self.passthrough.clear();
+            self.passthrough.extend(
+                self.pressed
+                    .iter()
+                    .map(|k| InputEvent::new_now(EventType::KEY, k.0, 1)),
             );
-            self.trig_cal[i].observe(now, defl);
-            self.trig_throw[i].observe(self.trig_cal[i].apply(defl));
-        }
-        // Compute after trigger correction so a trigger resting near zero
-        // (including drift now calibrated away) does not block sticks.
-        let buttons = self.buttons_held(now);
-        // Learn the full-scale throw (stick short throws included) from the
-        // RE-CENTERED position here — once per tick, including idle polls
-        // when a stick is held still and emits no new events. That lets
-        // both agreeing frames of a held peak be seen even on evdev where
-        // a motionless stick produces no further input packets.
-        for s in [&mut self.left, &mut self.right] {
-            let c = s.cal.apply(s.raw.0, s.raw.1);
-            s.throw.observe(c);
-        }
-        let mut updated = false;
-        if let Some(c) = self.left.tick_sampler(now, buttons) {
-            self.stats.left_center = c;
-            updated = true;
-        }
-        if let Some(c) = self.right.tick_sampler(now, buttons) {
-            self.stats.right_center = c;
-            updated = true;
-        }
-        // Recompute output stats after learning so a frame that promoted a
-        // learned stop publishes the corrected output immediately.
-        self.update_out_stats();
-        // Persist when a trigger baseline has moved noticeably too.
-        let t = (self.trig_cal[0].rest(), self.trig_cal[1].rest());
-        if (t.0 - self.profile.triggers.0).abs() > 0.002
-            || (t.1 - self.profile.triggers.1).abs() > 0.002
-        {
-            updated = true;
-        }
-        // …or when any full-scale throw grew (sticks or triggers).
-        if self.left.throw.values() != self.profile.left.full_scale
-            || self.right.throw.values() != self.profile.right.full_scale
-            || self.trig_throw[0].values() != self.profile.trigger_full.0
-            || self.trig_throw[1].values() != self.profile.trigger_full.1
-        {
-            updated = true;
-        }
-        if updated {
-            self.save_profile();
-        }
-        self.stats.left_raw = self.left.raw;
-        self.stats.right_raw = self.right.raw;
-
-        // 2. Snapshot last, so it reflects everything above.
-        self.publish_status();
-    }
-
-    /// Manual "Recalibrate now": commit the current raw rest position as
-    /// the center immediately (bypasses sampler timing/guardrails once)
-    /// AND restart full-scale learning — every stick direction and both
-    /// triggers relearn from scratch.
-    fn force_recenter(&mut self) {
-        let l = self.left.raw;
-        self.left.cal = StickCal::from_centers(l.0, l.1);
-        self.left.sampler.set_center(l);
-        let r = self.right.raw;
-        self.right.cal = StickCal::from_centers(r.0, r.1);
-        self.right.sampler.set_center(r);
-        self.left.throw.clear();
-        self.right.throw.clear();
-        self.trig_throw = [throw::TriggerThrow::new(0.0), throw::TriggerThrow::new(0.0)];
-        self.save_profile();
-        eprintln!(
-            "RestZero: manual recalibrate → L({:+.4},{:+.4}) R({:+.4},{:+.4})",
-            l.0, l.1, r.0, r.1
-        );
-        eprintln!(
-            "RestZero: full-scale relearning — rotate both sticks once to every edge, \
-             then pull both triggers fully"
-        );
-    }
-
-    /// "Reset profile": back to factory defaults (centers 0, deadzone 0.08,
-    /// trigger rests unlearned), applied live and persisted.
-    fn reset_profile(&mut self) {
-        self.profile.left = StickProfile::default();
-        self.profile.right = StickProfile::default();
-        self.profile.triggers = (0.0, 0.0);
-        self.profile.rescue_lx = false;
-        self.profile.rescue_ly = false;
-        self.profile.rescue_rx = false;
-        self.profile.rescue_ry = false;
-
-        self.left.cal = StickCal::from_centers(0.0, 0.0);
-        self.left.sampler.set_center((0.0, 0.0));
-        self.left.dz = Deadzone::new(StickProfile::default().deadzone);
-        self.left.throw.clear();
-        self.right.cal = StickCal::from_centers(0.0, 0.0);
-        self.right.sampler.set_center((0.0, 0.0));
-        self.right.dz = Deadzone::new(StickProfile::default().deadzone);
-        self.right.throw.clear();
-        self.trig_cal = [TriggerCal::new(0.0), TriggerCal::new(0.0)];
-        self.trig_throw = [throw::TriggerThrow::new(0.0), throw::TriggerThrow::new(0.0)];
-        self.trig_held = [HeldGate::new(), HeldGate::new()];
-
-        self.rescue_dirty = true;
-        self.save_profile();
-        eprintln!("RestZero: profile reset to defaults");
-    }
-
-    /// Push a fresh snapshot to the status server (no-op if not attached).
-    fn publish_status(&self) {
-        let Some(shared) = &self.shared else { return };
-        let trig = |i: usize, p: &Pump| -> [f64; 2] {
-            // true raw (pre-filter) for diagnosis; glitch-filtered +
-            // corrected for what games actually receive.
-            let raw = p.trig_ranges[i].to_deflection(p.trig_units[i] as f64);
-            [
-                raw,
-                throw::scale_trigger(
-                    p.trig_cal[i].apply(p.trig_guard[i].current()),
-                    p.trig_throw[i].values(),
-                ),
-            ]
-        };
-        let lt = trig(0, self);
-        let rt = trig(1, self);
-        shared.publish(crate::status::Status {
-            connected: true,
-            device: self.stats.device_name.clone(),
-            virtual_node: self.stats.virtual_node.clone(),
-            left: crate::status::StickStatus {
-                raw: [self.stats.left_raw.0, self.stats.left_raw.1],
-                out: [self.stats.left_out.0, self.stats.left_out.1],
-                center: [self.stats.left_center.0, self.stats.left_center.1],
-                deadzone: self.left.dz.radius,
-            },
-            right: crate::status::StickStatus {
-                raw: [self.stats.right_raw.0, self.stats.right_raw.1],
-                out: [self.stats.right_out.0, self.stats.right_out.1],
-                center: [self.stats.right_center.0, self.stats.right_center.1],
-                deadzone: self.right.dz.radius,
-            },
-            triggers: crate::status::TriggerStatus {
-                raw: [lt[0], rt[0]],
-                out: [lt[1], rt[1]],
-                rest: [self.trig_cal[0].rest(), self.trig_cal[1].rest()],
-            },
-            buttons: Some(self.xinput_buttons()),
-            // D-pad rescue is shared across both backends; console
-            // show/hide is Windows-only, so Linux reports None for it.
-            rescue_lx: Some(self.profile.rescue_lx),
-            rescue_ly: Some(self.profile.rescue_ly),
-            rescue_rx: Some(self.profile.rescue_rx),
-            rescue_ry: Some(self.profile.rescue_ry),
-            console: None,
-            frames: self.stats.frames,
-            uptime_sec: self.start.elapsed().as_secs(),
+            self.emit(&mut pad)?;
+            Ok(pad)
         });
+        if result.is_err() {
+            dev.ungrab()?;
+        }
+        result
     }
 
-    fn update_out_stats(&mut self) {
-        let (lox, loy, rox, roy) = self.rescue_overrides();
-        let fix = |s: &Stick, ox: Option<f64>, oy: Option<f64>| {
-            let (dx, dy) = s.out_norm();
-            (ox.unwrap_or(dx), oy.unwrap_or(dy))
-        };
-        self.stats.left_out = fix(&self.left, lox, loy);
-        self.stats.right_out = fix(&self.right, rox, roy);
+    fn neutral_events(
+        &self,
+        keys: &AttributeSetRef<Key>,
+        axes: &AttributeSetRef<Axis>,
+    ) -> Vec<InputEvent> {
+        // A failed emit or an unfinished report can leave the target holding
+        // a key the physical device already released. Clear all mapped keys.
+        let mut events: Vec<_> = keys
+            .iter()
+            .map(|k| InputEvent::new_now(EventType::KEY, k.0, 0))
+            .collect();
+        for (i, a) in self.axes.iter().enumerate() {
+            let v = if i < 4 {
+                (self.ranges[i].mid() + 0.5).floor()
+            } else {
+                self.ranges[i].min
+            };
+            events.push(InputEvent::new_now(EventType::ABSOLUTE, a.0, v as i32));
+        }
+        for a in [Axis::ABS_HAT0X, Axis::ABS_HAT0Y] {
+            if axes.contains(a) {
+                events.push(InputEvent::new_now(EventType::ABSOLUTE, a.0, 0));
+            }
+        }
+        events
     }
 
-    /// One-line status for `--dry-run` / verbose logging.
-    pub fn status_line(&self) -> String {
-        format!(
-            "[{}] L raw({:+.3},{:+.3}) → out({:+.3},{:+.3}) c({:+.3},{:+.3}) | \
-             R raw({:+.3},{:+.3}) → out({:+.3},{:+.3}) c({:+.3},{:+.3}) | frames {}",
-            self.stats.device_name,
-            self.stats.left_raw.0,
-            self.stats.left_raw.1,
-            self.stats.left_out.0,
-            self.stats.left_out.1,
-            self.stats.left_center.0,
-            self.stats.left_center.1,
-            self.stats.right_raw.0,
-            self.stats.right_raw.1,
-            self.stats.right_out.0,
-            self.stats.right_out.1,
-            self.stats.right_center.0,
-            self.stats.right_center.1,
-            self.stats.frames,
-        )
+    fn neutralize(&self, pad: &mut VirtualPad, dev: &Device) {
+        let events = self.neutral_events(
+            dev.supported_keys().unwrap_or_default(),
+            dev.supported_absolute_axes().unwrap_or_default(),
+        );
+        let _ = pad.emit(&events);
+    }
+}
+
+#[derive(Default)]
+struct Target {
+    pad: Option<VirtualPad>,
+    detail: String,
+    retry: Option<Instant>,
+}
+
+impl Target {
+    fn failed(&mut self, e: io::Error) {
+        self.pad = None;
+        self.detail = format!(
+            "{e}. Check /dev/uinput access. Games receive raw input. Retrying automatically."
+        );
+        self.retry = Some(Instant::now() + Duration::from_secs(3));
     }
 
-    pub fn save_now(&mut self) {
-        self.save_profile();
+    fn send(&mut self, p: &mut Pump, dev: &mut Device) -> io::Result<()> {
+        if let Some(pad) = &mut self.pad {
+            if let Err(e) = p.emit(pad) {
+                p.neutralize(pad, dev);
+                self.failed(e);
+                dev.ungrab()?;
+            }
+        } else {
+            p.passthrough.clear();
+        }
+        Ok(())
     }
+}
+
+/// The console is rate-limited independently of dashboard telemetry. Health
+/// Check needs fresh measurements even with `--dry-run` and no virtual output.
+struct Reports {
+    publish_at: Instant,
+    log_at: Instant,
+}
+
+impl Reports {
+    fn new(now: Instant) -> Self {
+        Self {
+            publish_at: now,
+            log_at: now,
+        }
+    }
+
+    fn publish(&mut self, now: Instant, immediate: bool) -> bool {
+        if !immediate && now < self.publish_at {
+            return false;
+        }
+        self.publish_at = now + Duration::from_millis(16);
+        true
+    }
+
+    fn log(&mut self, now: Instant) -> bool {
+        if now < self.log_at {
+            return false;
+        }
+        self.log_at = now + Duration::from_secs(1);
+        true
+    }
+}
+
+pub(crate) fn run(
+    ctl: &device::Controller,
+    mut dev: Device,
+    key: String,
+    args: &crate::Args,
+    shared: &Shared,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let mut p = Pump::open(&dev, key, args.deadzone)?;
+    let start = Instant::now();
+    let mut reports = Reports::new(start);
+    let mut battery_at = start;
+    let mut battery = None;
+    let mut target = Target::default();
+    let mut partial = false;
+    let result = (|| -> io::Result<()> {
+        while !shutdown.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if !partial
+                && !args.dry_run
+                && target.pad.is_none()
+                && target.retry.is_none_or(|at| now >= at)
+            {
+                match p.attach(&mut dev) {
+                    Ok(pad) => {
+                        target.pad = Some(pad);
+                        target.detail.clear();
+                    }
+                    Err(e) => target.failed(e),
+                }
+                reports.publish_at = now;
+            }
+            if poll_readable(&dev, 16)? {
+                let events: Vec<_> = dev.fetch_events()?.collect();
+                for event in events {
+                    partial = !p.ingest(event);
+                    if !partial {
+                        p.sample(start.elapsed().as_millis() as u64);
+                        target.send(&mut p, &mut dev)?;
+                    }
+                }
+            } else if !partial {
+                p.sample(start.elapsed().as_millis() as u64);
+                target.send(&mut p, &mut dev)?;
+            }
+            if let Some(pad) = &mut target.pad {
+                if let Err(e) = pad.pump_rumble(&mut dev, p.controller.profile().tuning.rumble) {
+                    target.detail = format!("Rumble unavailable: {e}");
+                }
+            }
+            if partial {
+                continue;
+            }
+            let reply = shared.take(&p.controller.profile().key).map(|ticket| {
+                let result = p.controller.apply(&ticket.command);
+                (ticket, result)
+            });
+            if reply.is_some() {
+                target.send(&mut p, &mut dev)?;
+            }
+            if reports.publish(now, reply.is_some()) {
+                if now >= battery_at {
+                    battery = device::battery(&ctl.path);
+                    battery_at = now + Duration::from_secs(30);
+                }
+                let mut s = p.controller.status(&ctl.name);
+                s.output = if let Some(pad) = &target.pad {
+                    s.rumble_supported = pad.rumble_supported();
+                    s.virtual_node = pad
+                        .node
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "uinput".into());
+                    Output::Active
+                } else if args.dry_run {
+                    Output::Monitor
+                } else {
+                    Output::Unavailable
+                };
+                s.detail = target.detail.clone();
+                s.battery = battery.clone();
+                if args.dry_run && reports.log(now) {
+                    println!(
+                        "{}  left {:.3?}  right {:.3?}  triggers {:.3?}",
+                        s.device, s.left.out, s.right.out, s.triggers.out
+                    );
+                }
+                shared.publish(s);
+            }
+            if let Some((ticket, result)) = reply {
+                ticket.finish(result);
+            }
+        }
+        Ok(())
+    })();
+    if let Some(mut pad) = target.pad.take() {
+        p.neutralize(&mut pad, &dev);
+        let _ = pad.pump_rumble(&mut dev, false);
+        drop(pad);
+        let _ = dev.ungrab();
+    }
+    shared.remove(&p.controller.profile().key);
+    if let Err(e) = p.controller.save() {
+        eprintln!("RestZero: save failed for {}: {e}", ctl.name);
+    }
+    result
+}
+
+/// A hat axis provides both directions even if the device has no D-pad keys.
+fn supported_buttons(keys: &AttributeSetRef<Key>, axes: &AttributeSetRef<Axis>) -> u32 {
+    let keys = keys.iter().collect();
+    let x = i8::from(axes.contains(Axis::ABS_HAT0X));
+    let y = i8::from(axes.contains(Axis::ABS_HAT0Y));
+    xinput_buttons(&keys, -x, -y) | xinput_buttons(&keys, x, y)
 }
 
 /// Map evdev key/hat state to the XInput `wButtons` bitmask the dashboard
@@ -1025,13 +438,6 @@ fn xinput_buttons(pressed: &HashSet<Key>, hat_x: i8, hat_y: i8) -> u32 {
     b
 }
 
-fn is_dpad_key(k: Key) -> bool {
-    matches!(
-        k,
-        Key::BTN_DPAD_UP | Key::BTN_DPAD_DOWN | Key::BTN_DPAD_LEFT | Key::BTN_DPAD_RIGHT
-    )
-}
-
 /// poll() the device fd for readability with timeout.
 pub fn poll_readable(dev: &Device, ms: i32) -> io::Result<bool> {
     let mut fds = libc::pollfd {
@@ -1059,83 +465,192 @@ pub fn poll_readable(dev: &Device, ms: i32) -> io::Result<bool> {
     Ok(fds.revents & libc::POLLIN != 0)
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::{outputs_changed, trigger_held, xinput_buttons, Pump};
-    use evdev::Key;
-    use restzero_core::{TriggerCal, TriggerGuard};
-    use std::collections::HashSet;
+    use super::*;
+    use restzero_core::controller::Action;
+
+    #[test]
+    fn dry_run_keeps_live_telemetry_between_console_updates() {
+        let start = Instant::now();
+        let mut reports = Reports::new(start);
+        let mut readings = 0;
+        let mut messages = 0;
+        for ms in (0..1000).step_by(16) {
+            let now = start + Duration::from_millis(ms);
+            if reports.publish(now, false) {
+                readings += 1;
+                if reports.log(now) {
+                    messages += 1;
+                }
+            }
+        }
+        assert!(
+            readings >= 60,
+            "Health Check needs a continuous stream of samples"
+        );
+        assert_eq!(messages, 1);
+        let next = start + Duration::from_millis(999);
+        assert!(!reports.publish(next, false));
+        assert!(reports.publish(next, true), "publish a reply immediately");
+        assert!(reports.log(start + Duration::from_secs(1)));
+    }
+
+    fn synthetic(name: &str) -> Pump {
+        let dir = std::env::temp_dir().join(format!("restzero-pump-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let axes = [
+            Axis::ABS_X,
+            Axis::ABS_Y,
+            Axis::ABS_Z,
+            Axis::ABS_RZ,
+            Axis::ABS_BRAKE,
+            Axis::ABS_GAS,
+        ];
+        let ranges = std::array::from_fn(|i| {
+            if i < 4 {
+                AxisRange::new(-32768., 32767.)
+            } else {
+                AxisRange::new(0., 1023.)
+            }
+        });
+        Pump::new(
+            Controller::load(dir, "pad".into(), true).unwrap(),
+            axes,
+            ranges,
+        )
+    }
+
+    #[test]
+    fn learning_runs_once_per_report_and_uses_the_current_frame() {
+        let mut p = synthetic("report");
+        for (axis, v) in [
+            (Axis::ABS_Z, 29000),
+            (Axis::ABS_BRAKE, 940),
+            (Axis::ABS_HAT0Y, -1),
+        ] {
+            assert!(!p.ingest(InputEvent::new(EventType::ABSOLUTE, axis.0, v)));
+        }
+        assert_eq!(p.controller.status("").frames, 0);
+        assert!(p.ingest(InputEvent::new(EventType::SYNCHRONIZATION, 0, 0)));
+        p.sample(0);
+        let s = p.controller.status("");
+        assert_eq!(s.frames, 1);
+        assert_eq!(s.buttons, Some(1));
+        assert_eq!(s.profile.unwrap().right.full_scale, [0.; 4]);
+        assert!(s.right.raw[0] > 0.88);
+        assert!(s.triggers.raw[0] > 0.90);
+        assert_eq!(p.passthrough.len(), 1, "only hat goes through raw");
+        p.sample(16);
+        assert_eq!(p.units()[2], 32767);
+        assert_eq!(p.units()[4], 1023);
+    }
 
     #[test]
     fn corrected_trigger_drift_does_not_count_as_held() {
         // Raw trigger drift above the old 25% held gate is learned as rest
         // and its corrected deflection falls to zero: it must not block
         // stick auto-recalibration once corrected.
-        let mut cal = TriggerCal::new(0.0);
-        let mut guard = TriggerGuard::new();
-        let drifted = 0.275;
-        guard.filter(drifted, 0);
-        cal.observe(0, drifted);
-        assert!(trigger_held(&cal, &guard), "uncorrected drift is still held");
+        let mut p = synthetic("drift");
+        p.values[4] = 281;
+        p.sample(0);
+        assert!(p.controller.output().triggers[0] > 0.25);
         for t in (10..=4_000u64).step_by(10) {
-            guard.filter(drifted, t);
-            cal.observe(t, drifted);
+            p.sample(t);
         }
-        assert!(cal.learned());
-        assert!(
-            !trigger_held(&cal, &guard),
-            "auto-corrected trigger drift must not block stick sampling"
-        );
+        assert!(p.controller.status("").triggers.rest[0] > 0.25);
+        assert_eq!(p.units()[4], 0);
 
         // A genuine pull above 25% after correction still blocks sampling.
-        guard.filter(1.0, 4_010);
-        cal.observe(4_010, 1.0);
-        assert!(trigger_held(&cal, &guard));
+        p.values[4] = 1023;
+        p.sample(4010);
+        assert_eq!(p.units()[4], 1023);
+    }
+
+    #[test]
+    fn teardown_releases_keys_and_hats_even_if_the_last_report_was_incomplete() {
+        let mut p = synthetic("neutral");
+        let buttons = evdev::AttributeSet::from_iter([Key::BTN_SOUTH, Key::BTN_START]);
+        let axes = evdev::AttributeSet::from_iter([Axis::ABS_HAT0Y]);
+        p.ingest(InputEvent::new(EventType::KEY, Key::BTN_START.0, 1));
+        p.ingest(InputEvent::new(EventType::ABSOLUTE, Axis::ABS_HAT0Y.0, -1));
+        p.sample(0);
+        // A release that never reached SYN_REPORT was never sent to uinput.
+        p.ingest(InputEvent::new(EventType::KEY, Key::BTN_START.0, 0));
+        p.ingest(InputEvent::new(EventType::ABSOLUTE, Axis::ABS_HAT0Y.0, 0));
+        let release = p.neutral_events(&buttons, &axes);
+        assert!(release.iter().all(|event| event.value() == 0));
+        assert!(release
+            .iter()
+            .any(|event| event.kind() == InputEventKind::Key(Key::BTN_START)));
+        assert!(release
+            .iter()
+            .any(|event| event.kind() == InputEventKind::AbsAxis(Axis::ABS_HAT0Y)));
+        assert!(!release
+            .iter()
+            .any(|event| event.kind() == InputEventKind::AbsAxis(Axis::ABS_HAT0X)));
     }
 
     #[test]
     fn stale_corrected_output_requests_reemission() {
-        let emitted_sticks = [Some((0, 0)), Some((100, -100))];
-        let emitted_trigs = [Some(0), Some(128)];
-        // Identical output: no redundant frame.
-        assert!(!outputs_changed(
-            emitted_sticks,
-            emitted_trigs,
-            [(0, 0), (100, -100)],
-            [0, 128]
-        ));
-        // Raw input unchanged, but auto-calibration recentered a stick.
-        assert!(outputs_changed(
-            emitted_sticks,
-            emitted_trigs,
-            [(0, 0), (0, 0)],
-            [0, 128]
-        ));
-        // Trigger drift learned/cleared changes corrected trigger output.
-        assert!(outputs_changed(
-            emitted_sticks,
-            emitted_trigs,
-            [(0, 0), (100, -100)],
-            [0, 0]
-        ));
-        // First frame (nothing emitted yet) always needs a write.
-        assert!(outputs_changed(
-            [None, None],
-            [None, None],
-            [(0, 0), (0, 0)],
-            [0, 0]
-        ));
+        let mut p = synthetic("emit");
+        p.values[0] = 4200;
+        for t in (0..1000).step_by(10) {
+            p.sample(t);
+        }
+        assert_eq!(p.events().len(), 6);
+        p.emitted = Some(p.units());
+        assert!(p.events().is_empty());
+        p.controller.execute(&Action::QuickRecenter).unwrap();
+        assert_eq!(p.events().len(), 1);
+        assert_eq!(p.events()[0].value(), 0);
+        p.emitted = Some([0, 0, 0, 0, 128, 0]);
+        assert_eq!(p.events()[0].code(), Axis::ABS_BRAKE.0);
     }
 
     #[test]
     fn dpad_dir_hat_and_keys_cancel_conflicts() {
-        assert_eq!(Pump::dpad_dir(0, false, false), None);
-        assert_eq!(Pump::dpad_dir(0, true, false), Some(-1.0));
-        assert_eq!(Pump::dpad_dir(0, false, true), Some(1.0));
-        assert_eq!(Pump::dpad_dir(0, true, true), None);
-        assert_eq!(Pump::dpad_dir(-1, false, false), Some(-1.0));
-        assert_eq!(Pump::dpad_dir(1, false, false), Some(1.0));
+        let mut p = synthetic("polarity");
+        p.controller
+            .execute(&Action::Rescue { axis: 1, on: true })
+            .unwrap();
+        for (i, (hat, up, down, expected)) in [
+            (0, false, false, 0),
+            (0, true, false, -32768),
+            (0, false, true, 32767),
+            (0, true, true, 0),
+            (-1, false, false, -32768),
+            (1, false, false, 32767),
+            (1, true, false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.hat[1] = hat;
+            p.pressed.clear();
+            if up {
+                p.pressed.insert(Key::BTN_DPAD_UP);
+            }
+            if down {
+                p.pressed.insert(Key::BTN_DPAD_DOWN);
+            }
+            p.sample(i as u64 * 10);
+            assert_eq!(p.units()[1], expected);
+        }
+    }
+
+    #[test]
+    fn button_support_includes_each_advertised_hat_axis_and_mapped_keys_only() {
+        let keys = evdev::AttributeSet::from_iter([Key::BTN_SOUTH, Key::BTN_EAST, Key::BTN_MODE]);
+        let mut axes = evdev::AttributeSet::from_iter([Axis::ABS_X, Axis::ABS_HAT0Y]);
+        assert_eq!(supported_buttons(&keys, &axes), 0x3003);
+        axes.insert(Axis::ABS_HAT0X);
+        assert_eq!(supported_buttons(&keys, &axes), 0x300f);
+        let digital = evdev::AttributeSet::from_iter([Key::BTN_DPAD_RIGHT, Key::BTN_START]);
+        assert_eq!(
+            supported_buttons(&digital, &evdev::AttributeSet::new()),
+            0x0018
+        );
     }
 
     #[test]
@@ -1165,8 +680,17 @@ mod tests {
         .collect();
         assert_eq!(
             xinput_buttons(&keys, 0, 0),
-            0x0001 | 0x0010 | 0x0020 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x1000 | 0x2000
-                | 0x4000 | 0x8000
+            0x0001
+                | 0x0010
+                | 0x0020
+                | 0x0040
+                | 0x0080
+                | 0x0100
+                | 0x0200
+                | 0x1000
+                | 0x2000
+                | 0x4000
+                | 0x8000
         );
     }
 }

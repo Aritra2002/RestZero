@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect, Shape,
-    Stroke, Vec2,
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect, Shape, Stroke,
+    Vec2,
 };
 
 // Palette (approved Calibration Deck tokens).
@@ -72,7 +72,9 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         FAM_SG_REGULAR.into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/SpaceGrotesk-Regular.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/SpaceGrotesk-Regular.ttf"
+        )),
     );
     fonts.font_data.insert(
         FAM_SG_MEDIUM.into(),
@@ -84,11 +86,15 @@ pub fn install(ctx: &egui::Context) {
     );
     fonts.font_data.insert(
         FAM_JB_REGULAR.into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Regular.ttf"
+        )),
     );
     fonts.font_data.insert(
         FAM_JB_MEDIUM.into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/JetBrainsMono-Medium.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Medium.ttf"
+        )),
     );
     fonts.font_data.insert(
         FAM_JB_BOLD.into(),
@@ -120,9 +126,10 @@ pub fn install(ctx: &egui::Context) {
         FontFamily::Proportional,
         with_fallback(FAM_SG_REGULAR, &old_prop),
     );
-    fonts
-        .families
-        .insert(FontFamily::Monospace, with_fallback(FAM_JB_REGULAR, &old_mono));
+    fonts.families.insert(
+        FontFamily::Monospace,
+        with_fallback(FAM_JB_REGULAR, &old_mono),
+    );
     fonts.families.insert(
         named(FAM_SG_REGULAR),
         with_fallback(FAM_SG_REGULAR, &old_prop),
@@ -153,14 +160,25 @@ pub fn install(ctx: &egui::Context) {
     v.window_fill = PANEL;
     v.extreme_bg_color = WELL;
     v.faint_bg_color = RAISED;
-    v.selection.bg_fill = GREEN;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x0B, 0x1A, 0x12));
+    v.window_stroke = Stroke::new(1.0_f32, STROKE_STRONG);
+    v.window_rounding = RADIUS_INSET.into();
+    v.hyperlink_color = SKY;
+    v.selection.bg_fill = mix(RAISED, GREEN, 0.20);
+    v.selection.stroke = Stroke::new(1.5_f32, GREEN);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, STROKE);
-    v.widgets.inactive.bg_fill = RAISED;
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x1D, 0x25, 0x30);
-    v.widgets.active.bg_fill = GREEN;
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x05, 0x10, 0x0A));
-    v.override_text_color = Some(TEXT);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    let control = |fill, border, text| egui::style::WidgetVisuals {
+        bg_fill: fill,
+        weak_bg_fill: fill,
+        bg_stroke: Stroke::new(1.0_f32, border),
+        fg_stroke: Stroke::new(1.5_f32, text),
+        rounding: 8.0.into(),
+        expansion: 0.,
+    };
+    v.widgets.inactive = control(RAISED, STROKE_STRONG, TEXT);
+    v.widgets.hovered = control(mix(RAISED, SKY, 0.09), TEXT_FAINT, TEXT);
+    v.widgets.active = control(mix(RAISED, GREEN, 0.10), GREEN, TEXT);
+    v.widgets.open = control(RAISED, GREEN, GREEN);
     ctx.set_visuals(v);
 
     ctx.style_mut(|s| {
@@ -168,7 +186,8 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.button_padding = Vec2::new(12.0, 7.0);
         s.spacing.interact_size = Vec2::new(36.0, 28.0);
         s.text_styles.insert(egui::TextStyle::Body, font(13.0));
-        s.text_styles.insert(egui::TextStyle::Button, font_medium(12.5));
+        s.text_styles
+            .insert(egui::TextStyle::Button, font_medium(12.5));
         s.text_styles.insert(egui::TextStyle::Small, font(11.0));
         s.text_styles.insert(egui::TextStyle::Monospace, mono(12.0));
     });
@@ -179,7 +198,9 @@ pub fn install(ctx: &egui::Context) {
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |x: u8, y: u8| -> u8 {
-        (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
     };
     Color32::from_rgba_unmultiplied(
         ch(a.r(), b.r()),
@@ -190,7 +211,12 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 pub fn alpha(color: Color32, a: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (a.clamp(0.0, 1.0) * 255.0) as u8,
+    )
 }
 
 /// Subtle matte radial wash + vignette painted as a single mesh over the
@@ -217,7 +243,11 @@ pub fn paint_backdrop(p: &egui::Painter, rect: Rect) {
 
             let base = mix(CHASSIS, Color32::from_rgb(0x0C, 0x16, 0x18), glow * 0.5);
             let color = mix(
-                mix(Color32::from_rgb(0x04, 0x05, 0x07), base, vignette.powf(0.65)),
+                mix(
+                    Color32::from_rgb(0x04, 0x05, 0x07),
+                    base,
+                    vignette.powf(0.65),
+                ),
                 Color32::from_rgb(0x13, 0x2A, 0x23),
                 glow * 0.16,
             );

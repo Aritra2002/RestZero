@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-76e6a46109315ce8
 
-use restzero_core::{AutoConfig, AutoSampler, AutoEvent, RestConfig, TriggerCal};
+use restzero_core::{AutoConfig, AutoEvent, AutoSampler, RestConfig, TriggerCal};
 
 fn jitter(t: u64) -> f64 {
-    let pattern = [-0.03, 0.02, -0.02, 0.03, 0.0, -0.025, 0.025, 0.01, -0.01, 0.03];
+    let pattern = [
+        -0.03, 0.02, -0.02, 0.03, 0.0, -0.025, 0.025, 0.01, -0.01, 0.03,
+    ];
     pattern[(t / 10) as usize % pattern.len()]
 }
 
@@ -43,5 +45,8 @@ fn noisy_trigger_drift_does_not_starve_stick_recalibration() {
     }
     let (t, new) = updated.expect("stick drift must auto-recenter despite trigger drift");
     assert!(t < 20_000, "updated at {t}");
-    assert!((new.0 - 0.30).abs() < 0.02 && (new.1 + 0.22).abs() < 0.02, "center {new:?}");
+    assert!(
+        (new.0 - 0.30).abs() < 0.02 && (new.1 + 0.22).abs() < 0.02,
+        "center {new:?}"
+    );
 }

@@ -268,9 +268,15 @@ def cmd_verify_binaries(require: bool) -> int:
                 if text.encode("utf-16le") not in data:
                     errors.append(f"{rel}: missing UTF-16LE {label}")
         if not path.name.endswith(".exe") and os.access(path, os.X_OK):
+            # Cross-build hosts can run the same --version check via QEMU.
+            # Accept one explicit executable, never a shell command.
+            runner = os.environ.get("RESTZERO_LINUX_RUNNER")
+            command = [str(path), "--version"]
+            if runner:
+                command.insert(0, runner)
             try:
                 result = subprocess.run(
-                    [str(path), "--version"],
+                    command,
                     capture_output=True,
                     text=True,
                     timeout=15,

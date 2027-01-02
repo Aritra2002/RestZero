@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-2aeb2a5151076829
 
-//! Triggers panel: two precision faders with ticks, ghost raw fill, green
-//! output fill, amber rest notch and delta label.
+//! Trigger faders: sampled percentages above smoothed raw/output tracks
+//! and an amber marker for the learned rest position.
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Stroke, Ui, Vec2};
 
-use crate::api::Status;
+use crate::api::{Status, Triggers as TriggerSample};
 use crate::motion::{self, Spring};
 use crate::theme::*;
 use crate::widgets::{panel, panel_header};
@@ -15,7 +15,7 @@ use crate::widgets::{panel, panel_header};
 const OMEGA: f32 = 48.0;
 const REST_OMEGA: f32 = 28.0;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct TriggerAnim {
     raw: Spring,
     out: Spring,
@@ -24,42 +24,24 @@ struct TriggerAnim {
     initialized: bool,
 }
 
-impl Default for TriggerAnim {
-    fn default() -> Self {
-        Self {
-            raw: Spring::default(),
-            out: Spring::default(),
-            rest: Spring::default(),
-            flash_start: None,
-            initialized: false,
-        }
-    }
-}
-
 impl TriggerAnim {
     fn update(&mut self, raw: f64, out: f64, rest: f64, dt: f32, reduced: bool) {
-        if !self.initialized || reduced {
-            self.raw.snap(raw as f32);
-            self.out.snap(out as f32);
-            self.rest.snap(rest as f32);
-            self.initialized = true;
-            return;
-        }
-        self.raw.step(dt, raw as f32, OMEGA);
-        self.out.step(dt, out as f32, OMEGA);
-        self.rest.step(dt, rest as f32, REST_OMEGA);
+        let snap = !self.initialized || reduced;
+        self.raw.set(dt, raw as f32, OMEGA, snap);
+        self.out.set(dt, out as f32, OMEGA, snap);
+        self.rest.set(dt, rest as f32, REST_OMEGA, snap);
+        self.initialized = true;
     }
 }
 
+#[derive(Default)]
 pub struct Triggers {
     anim: [TriggerAnim; 2],
 }
 
 impl Triggers {
     pub fn new() -> Self {
-        Self {
-            anim: [TriggerAnim::default(), TriggerAnim::default()],
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
@@ -89,24 +71,22 @@ impl Triggers {
     pub fn draw(&mut self, ui: &Ui, rect: Rect, status: &Status, now: f64, dt: f32, reduced: bool) {
         let p = ui.painter();
         panel(p, rect);
-        let content = panel_header(p, rect, "TRIGGERS", Some("rest correction"), None);
-        for i in 0..2 {
-            self.anim[i].update(
-                status.triggers.raw[i],
-                status.triggers.out[i],
-                status.triggers.rest[i],
-                dt,
-                reduced,
-            );
-        }
+        let content = panel_header(
+            p,
+            rect,
+            "TRIGGERS",
+            Some("Δ = OUT − RAW (percentage points)"),
+            None,
+        );
+        self.update(status, dt, reduced);
         let gap = 8.0;
-        let row_h = ((content.height() - gap) * 0.5).max(58.0);
+        let row_h = (content.height() - gap) * 0.5;
         for i in 0..2 {
             let row = Rect::from_min_size(
                 Pos2::new(content.left(), content.top() + i as f32 * (row_h + gap)),
                 Vec2::new(content.width(), row_h),
             );
-            self.draw_row(p, row, i, &self.anim[i], now, reduced);
+            self.draw_row(p, row, i, &status.triggers, now, reduced);
             if i == 0 {
                 let y = row.bottom() + gap * 0.5;
                 p.line_segment(
@@ -122,117 +102,95 @@ impl Triggers {
         p: &egui::Painter,
         row: Rect,
         i: usize,
-        anim: &TriggerAnim,
+        sample: &TriggerSample,
         now: f64,
         reduced: bool,
     ) {
-        let name = if i == 0 { "LT" } else { "RT" };
-        let full = if i == 0 { "LEFT TRIGGER" } else { "RIGHT TRIGGER" };
-        let top = row.top() + 2.0;
-
-        p.text(Pos2::new(row.left(), top), Align2::LEFT_TOP, name, font_medium(13.5), TEXT);
-        let name_w = p
-            .layout_no_wrap(name.to_owned(), font_medium(13.5), TEXT)
-            .size()
-            .x;
+        let anim = &self.anim[i];
+        let track_h = (row.height() * 0.22).clamp(12.0, 18.0);
+        let track_y = row.center().y - track_h * 0.5;
+        let top = track_y - 13.0;
+        let (name, side) = if i == 0 {
+            ("LT", "Left trigger")
+        } else {
+            ("RT", "Right trigger")
+        };
         p.text(
-            Pos2::new(row.left() + name_w + 7.0, top + 4.0),
-            Align2::LEFT_TOP,
-            full,
-            font(9.5),
-            TEXT_FAINT,
+            Pos2::new(row.left(), top),
+            Align2::LEFT_CENTER,
+            name,
+            font_medium(14.0),
+            TEXT,
         );
-        let rest = anim.rest.value.clamp(0.0, 1.0);
-        let delta_txt = format!("REST {:+.1}%", rest * 100.0);
-        let sub_w = p
-            .layout_no_wrap(full.to_owned(), font(9.5), TEXT_FAINT)
-            .size()
-            .x;
         p.text(
-            Pos2::new(row.left() + name_w + 14.0 + sub_w, top + 2.5),
-            Align2::LEFT_TOP,
-            delta_txt,
-            mono_medium(9.5),
-            AMBER,
+            Pos2::new(row.left() + 26.0, top),
+            Align2::LEFT_CENTER,
+            side,
+            font(11.5),
+            TEXT_DIM,
         );
 
-        let raw = anim.raw.value.clamp(0.0, 1.0);
-        let out = anim.out.value.clamp(0.0, 1.0);
-        let out_txt = format!("OUT {:.1}%", out * 100.0);
-        let raw_txt = format!("RAW {:.1}%", raw * 100.0);
-        let out_w = p
-            .layout_no_wrap(out_txt.clone(), mono_bold(12.5), GREEN)
-            .size()
-            .x;
-        let raw_w = p
-            .layout_no_wrap(raw_txt.clone(), mono(9.5), TEXT_FAINT)
-            .size()
-            .x;
-        p.text(
-            Pos2::new(row.right(), top + 1.0),
-            Align2::RIGHT_TOP,
-            out_txt,
-            mono_bold(12.5),
-            GREEN,
-        );
-        p.text(
-            Pos2::new(row.right() - out_w - 12.0, top + 4.0),
-            Align2::RIGHT_TOP,
-            raw_txt,
-            mono(9.5),
-            TEXT_FAINT,
-        );
-        let _ = raw_w;
+        // Fixed-width columns stay aligned as a pull crosses 10% or 100%.
+        let step = ((row.width() - 104.0) / 4.0).min(116.0);
+        let delta = 100.0 * (sample.out[i] - sample.raw[i]);
+        let delta = if delta.abs() < 0.05 { 0.0 } else { delta };
+        for (col, (text, color)) in [
+            (format!("REST {:5.1}%", sample.rest[i] * 100.0), AMBER),
+            (format!("Δ {delta:+6.1} pp"), TEXT_DIM),
+            (format!("RAW {:5.1}%", sample.raw[i] * 100.0), SKY),
+            (format!("OUT {:5.1}%", sample.out[i] * 100.0), GREEN),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.text(
+                Pos2::new(row.right() - step * (3 - col) as f32, top),
+                Align2::RIGHT_CENTER,
+                text,
+                if col == 3 {
+                    mono_bold(12.0)
+                } else {
+                    mono_medium(11.0)
+                },
+                color,
+            );
+        }
 
-        let track_h = 13.0;
-        let track_y = row.top() + (row.height() * 0.33).clamp(20.0, 27.0);
         let track = Rect::from_min_size(
             Pos2::new(row.left(), track_y),
             Vec2::new(row.width(), track_h),
         );
         p.rect_filled(track, 6.5, WELL);
-        p.rect_stroke(track, 6.5, Stroke::new(1.0_f32, Color32::from_rgb(0x1D, 0x26, 0x31)));
+        p.rect_stroke(
+            track,
+            6.5,
+            Stroke::new(1.0_f32, Color32::from_rgb(0x1D, 0x26, 0x31)),
+        );
 
-        let inner_l = track.left() + 1.5;
-        let inner_r = track.right() - 1.5;
-        let inner_w = (inner_r - inner_l).max(1.0);
-        let inner_h = track.height() - 3.0;
-        let fill_rect = |frac: f32| -> Option<Rect> {
-            let w = inner_w * frac.clamp(0.0, 1.0);
-            if w <= 0.5 {
-                None
-            } else {
-                Some(Rect::from_min_size(
-                    Pos2::new(inner_l, track.top() + 1.5),
-                    Vec2::new(w, inner_h),
-                ))
+        let inner = track.shrink(1.5);
+        let x_at = |v: f32| inner.left() + inner.width() * v.clamp(0.0, 1.0);
+        // Separate strips keep RAW visible even when OUT matches or exceeds it.
+        let split = inner.top() + inner.height() * 0.3;
+        for (value, y0, y1, color) in [
+            (anim.raw.value, inner.top(), split, SKY),
+            (anim.out.value, split + 1.0, inner.bottom(), GREEN),
+        ] {
+            let fill = Rect::from_min_max(Pos2::new(inner.left(), y0), Pos2::new(x_at(value), y1));
+            if fill.width() > 0.5 {
+                p.rect_filled(fill, (fill.height() * 0.5).min(fill.width() * 0.5), color);
             }
-        };
-        // Ghost raw fill.
-        if let Some(r) = fill_rect(raw) {
-            p.rect_filled(r, 4.5, alpha(SKY, 0.30));
-            p.rect_stroke(r, 4.5, Stroke::new(1.0_f32, alpha(SKY, 0.12)));
-        }
-        // Output fill.
-        if let Some(r) = fill_rect(out) {
-            p.rect_filled(r, 4.5, GREEN);
-            p.rect_filled(
-                Rect::from_min_size(r.min + Vec2::new(1.0, 1.0), Vec2::new((r.width() - 2.0).max(0.0), 1.0)),
-                1.0,
-                Color32::from_white_alpha(55),
-            );
         }
 
         // 0 / 25 / 50 / 75 / 100 ticks and labels.
         for k in 0..=4 {
             let frac = k as f32 / 4.0;
-            let x = track.left() + track.width() * frac;
+            let x = x_at(frac);
             p.line_segment(
                 [
                     Pos2::new(x, track.bottom() + 2.0),
-                    Pos2::new(x, track.bottom() + 5.0),
+                    Pos2::new(x, track.bottom() + 4.5),
                 ],
-                Stroke::new(1.0_f32, Color32::from_rgb(0x30, 0x3B, 0x4A)),
+                Stroke::new(1.0_f32, TEXT_FAINT),
             );
             let label = match k {
                 0 => "0",
@@ -247,16 +205,16 @@ impl Triggers {
                 _ => Align2::CENTER_TOP,
             };
             p.text(
-                Pos2::new(x, track.bottom() + 8.0),
+                Pos2::new(x, track.bottom() + 5.5),
                 align,
                 label,
-                mono(8.5),
-                TEXT_FAINT,
+                mono(11.0),
+                TEXT_DIM,
             );
         }
 
         // Amber learned-rest notch + settle flash.
-        let x_rest = track.left() + track.width() * rest;
+        let x_rest = x_at(anim.rest.value);
         let flash = if reduced {
             0.0
         } else {
@@ -265,7 +223,11 @@ impl Triggers {
                 .unwrap_or(0.0)
         };
         if flash > 0.0 {
-            p.circle_filled(Pos2::new(x_rest, track.center().y), 13.0 + 8.0 * (1.0 - flash), alpha(AMBER, 0.16 * flash));
+            p.circle_filled(
+                Pos2::new(x_rest, track.center().y),
+                13.0 + 8.0 * (1.0 - flash),
+                alpha(AMBER, 0.16 * flash),
+            );
             p.line_segment(
                 [
                     Pos2::new(x_rest, track.top() - 5.0),
@@ -293,5 +255,66 @@ impl Triggers {
             8.0,
             alpha(AMBER, 0.08 * glow),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_percentages_and_signed_correction_fit_while_faders_are_moving() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut faders = Triggers::new();
+        let mut status = Status::default();
+        faders.update(&status, 0.016, false);
+        status.triggers.raw = [0.912, 0.5];
+        status.triggers.out = [0.812, 1.0];
+        status.triggers.rest = [0.0732, 0.0];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(506.0, 170.0));
+        let frame = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                faders.draw(ui, rect, &status, 1.0, 0.001, false);
+            });
+        });
+        assert!(faders.anim[0].out.value < 0.5);
+        let mut labels = Vec::new();
+        let mut bounds = Vec::new();
+        for s in &frame.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                let b = t.visual_bounding_rect();
+                assert!(
+                    rect.shrink(8.0).contains_rect(b),
+                    "{} outside panel",
+                    t.galley.text()
+                );
+                assert!(
+                    !bounds.iter().any(|r| b.intersects(*r)),
+                    "overlap at {}",
+                    t.galley.text()
+                );
+                bounds.push(b);
+                labels.push(
+                    t.galley
+                        .text()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        for expected in [
+            "RAW 91.2%",
+            "OUT 81.2%",
+            "REST 7.3%",
+            "Δ -10.0 pp",
+            "Δ +50.0 pp",
+        ] {
+            assert!(
+                labels.iter().any(|s| s == expected),
+                "{expected} missing from {labels:?}"
+            );
+        }
     }
 }

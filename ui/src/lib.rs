@@ -8,13 +8,22 @@
 
 pub mod api;
 pub mod app;
+mod desktop;
+mod games;
+mod guide;
+mod health;
 pub mod icons;
+mod live;
 pub mod motion;
+mod profiles;
+mod settings;
 pub mod theme;
 pub mod widgets;
 
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// Window title shown in the OS title bar.
 fn window_title() -> String {
@@ -27,13 +36,43 @@ fn window_title() -> String {
 
 /// Open the dashboard window. Blocks until the window is closed.
 pub fn run_dashboard() -> eframe::Result<()> {
-    let (tx, rx) = mpsc::channel();
-    api::spawn_poller(tx);
+    run(api::Bridge::http(), None)
+}
 
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../assets/branding/restzero-256.png"
-    ))
-    .expect("embedded RestZero icon PNG is valid");
+/// Both desktop executables share one lifetime for the engine, dashboard and
+/// game watcher. A signal or a window close lets the engine save before exit.
+pub fn run_embedded(
+    start: impl FnOnce(Arc<AtomicBool>, Arc<api::Shared>) -> Result<(), String>
+        + Send
+        + std::panic::UnwindSafe
+        + 'static,
+) -> eframe::Result<()> {
+    let shutdown = desktop::Shutdown::listen();
+    let shared = api::Shared::new();
+    let engine = {
+        let shared = shared.clone();
+        let flag = shutdown.flag.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| start(flag, shared.clone()));
+            if let Err(reason) =
+                result.unwrap_or_else(|_| Err("The controller engine stopped unexpectedly.".into()))
+            {
+                eprintln!("RestZero: {reason}");
+                shared.stop(reason);
+            }
+        })
+    };
+    let _watch = games::watch(shared.clone());
+    let result = run(api::Bridge::embedded(shared), Some(shutdown.clone()));
+    shutdown.flag.store(true, Ordering::Release);
+    let _ = engine.join();
+    result
+}
+
+fn run(bridge: api::Bridge, shutdown: Option<Arc<desktop::Shutdown>>) -> eframe::Result<()> {
+    let icon =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../assets/branding/restzero-256.png"))
+            .expect("embedded RestZero icon PNG is valid");
     let title = window_title();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -48,11 +87,13 @@ pub fn run_dashboard() -> eframe::Result<()> {
     eframe::run_native(
         "RestZero",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             // Font definitions take effect on the next pass; install them
             // before the first frame so named families are always bound.
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(rx)))
+            let mut app = app::App::new(bridge);
+            app.shutdown = shutdown;
+            Ok(Box::new(app))
         }),
     )
 }
@@ -81,7 +122,7 @@ mod tests {
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
         assert!(
-            icon.rgba.chunks_exact(4).any(|px| px[3] == 0),
+            icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
             "rounded tile corners stay transparent"
         );
     }

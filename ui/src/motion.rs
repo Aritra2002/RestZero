@@ -23,7 +23,10 @@ fn parse_on(v: &str) -> bool {
     )
 }
 
-fn pref_path() -> Option<std::path::PathBuf> {
+pub(crate) fn pref_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("RESTZERO_CONFIG_DIR") {
+        return Some(std::path::PathBuf::from(dir).join("ui.conf"));
+    }
     if let Ok(appdata) = std::env::var("APPDATA") {
         return Some(
             std::path::PathBuf::from(appdata)
@@ -48,36 +51,18 @@ fn pref_path() -> Option<std::path::PathBuf> {
     })
 }
 
-/// Initial reduced-motion state: the environment override wins, then the
-/// saved in-app setting, then full motion.
-pub fn preferred_reduced_motion() -> bool {
-    if let Ok(v) = std::env::var("RESTZERO_REDUCED_MOTION") {
-        return parse_on(&v);
-    }
+/// Migrate the simple preference from older versions on first use.
+pub(crate) fn legacy_preference() -> Option<bool> {
     if let Some(path) = pref_path() {
         if let Ok(contents) = std::fs::read_to_string(path) {
             for line in contents.lines() {
                 if let Some(value) = line.trim().strip_prefix("reduced_motion=") {
-                    return parse_on(value);
+                    return Some(parse_on(value));
                 }
             }
         }
     }
-    false
-}
-
-/// Persist the in-app reduced-motion setting. Best-effort: failures are
-/// ignored and the toggle still works for the current session.
-pub fn save_reduced_motion(on: bool) {
-    if let Some(path) = pref_path() {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(
-            path,
-            format!("reduced_motion={}\n", if on { "1" } else { "0" }),
-        );
-    }
+    None
 }
 
 /// Critically damped spring for a scalar telemetry channel. Exact step so
@@ -150,6 +135,31 @@ pub fn ease_out_cubic(p: f32) -> f32 {
     1.0 - (1.0 - p).powi(3)
 }
 
+/// Retarget the rescue drawer from its current position, even if the user
+/// changes direction halfway through the transition.
+#[derive(Default)]
+pub struct Drawer {
+    from: f32,
+    target: f32,
+    start: f64,
+}
+
+impl Drawer {
+    pub fn value(&mut self, now: f64, open: bool, reduced: bool) -> f32 {
+        let target = if open { 1.0 } else { 0.0 };
+        let t = ease_out_cubic(((now - self.start) / 0.22) as f32);
+        let current = self.from + (self.target - self.from) * t;
+        if reduced || target != self.target {
+            self.from = if reduced { target } else { current };
+            self.target = target;
+            self.start = now;
+            self.from
+        } else {
+            current
+        }
+    }
+}
+
 /// 0..1 alpha for a fading event of `duration` seconds at `age` seconds.
 /// Returns `None` once the event has finished.
 pub fn fade(age: f32, duration: f32) -> Option<f32> {
@@ -214,6 +224,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drawer_retargets_without_a_jump_and_completes_in_both_directions() {
+        let mut drawer = Drawer::default();
+        assert_eq!(drawer.value(0., true, false), 0.);
+        assert!((drawer.value(0.11, true, false) - 0.875).abs() < 0.001);
+        assert!((drawer.value(0.11, false, false) - 0.875).abs() < 0.001);
+        assert_eq!(drawer.value(0.34, false, false), 0.);
+        assert_eq!(drawer.value(0.35, true, true), 1.);
+        assert_eq!(drawer.value(0.4, false, true), 0.);
+        assert_eq!(drawer.value(1., true, false), 0.);
+        assert_eq!(drawer.value(1.22, true, false), 1.);
+        assert_eq!(drawer.value(2., false, false), 1.);
+        assert_eq!(drawer.value(2.22, false, false), 0.);
+    }
+
+    #[test]
     fn critically_damped_spring_settles_without_overshoot() {
         let mut s = Spring::default();
         let mut peak = 0.0f32;
@@ -242,14 +267,20 @@ mod tests {
         // After the same short window, the press has covered more of the
         // distance to its target than the release.
         let mut i = Interaction::default();
-        let mut j = Interaction { press: 1.0, ..Default::default() };
+        let mut j = Interaction {
+            press: 1.0,
+            ..Default::default()
+        };
         for _ in 0..2 {
             i.update(1.0 / 60.0, true, true, false);
             j.update(1.0 / 60.0, true, false, false);
         }
         let attack = i.press;
         let release = 1.0 - j.press;
-        assert!(attack > release + 0.1, "attack {attack} vs release {release}");
+        assert!(
+            attack > release + 0.1,
+            "attack {attack} vs release {release}"
+        );
 
         // Capture press after ~90 ms: should be nearly complete.
         let mut k = Interaction::default();

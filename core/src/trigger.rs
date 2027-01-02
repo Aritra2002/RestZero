@@ -11,25 +11,35 @@
 //!
 //! The baseline is monitored continuously, just like the stick center:
 //!
-//! * samples at/near the current baseline are tracked with a time-based EMA
-//!   (rate-independent, so Linux idle polls and Windows' 200 Hz loop behave
-//!   the same) — both upward drift and drift *clearing* back toward zero are
-//!   followed immediately
+//! * small changes and drift clearing are tracked with a time-based EMA
+//!   (so Linux idle polls and Windows' 200 Hz loop behave alike)
 //! * the first released observation after an unlearned start snaps directly
 //!   when it is near zero; a larger resting offset is adopted after it stays
 //!   stable for [`REST_HOLD_MS`] (so a trigger that powers up already drifted
 //!   is still auto-corrected)
-//! * a sudden upward jump above the learn window is only adopted after it
-//!   remains within [`REST_TOL`] for [`REST_HOLD_MS`] — a real pull changes
-//!   too fast to qualify, and values above [`REST_CAP`] are never rest (a
-//!   trigger "held from boot" can never become the baseline)
+//! * a rise of [`PULL_RISE`] away from a known rest is treated as a pull
+//!   until release. A steady throttle can last indefinitely, so stability
+//!   alone is insufficient. A previously measured offset can return on
+//!   release of a firm pull. Very slow ramps can still look like drift.
 
-/// How far above the current baseline immediately counts as released drift.
+/// First released observation at startup can be trusted up to this offset.
 const LEARN_WINDOW: f64 = 0.08;
+/// Larger than ordinary pot jitter (±3%) and small drift steps. Measure the
+/// whole rise from rest, not the difference between individual packets.
+const PULL_RISE: f64 = 0.045;
+/// A pull must return close to rest before the tracker is rearmed.
+const RELEASE_TOL: f64 = 0.005;
+/// A slow 2%/s throttle ramp needs 2 s to traverse the gap between
+/// RELEASE_TOL and PULL_RISE. Keep the baseline still during that time.
+const RAMP_MS: u64 = 2_000;
+/// A ramp can outlast that delay. While the incoming reading leads the
+/// smoothed candidate by more than one 8-bit count, keep waiting.
+const RAMP_LAG: f64 = 1.0 / 255.0;
+/// A monitoring pause cannot be evidence of a continuously held input.
+const MAX_GAP_MS: u64 = 1_000;
 /// EMA time constant for tracking baseline movement (milliseconds).
 const TAU_MS: f64 = 500.0;
-/// How long a larger candidate resting offset must stay stable before it is
-/// adopted as drift rather than a finger resting on the trigger.
+/// How long a larger startup or returning offset must stay stable.
 const REST_HOLD_MS: u64 = 3_000;
 /// Allowed tolerance band around a larger candidate resting offset while it
 /// is being confirmed. Worn trigger pots jitter by a few percent, so a tight
@@ -42,7 +52,7 @@ const CAND_TAU_MS: f64 = 250.0;
 /// Rest baseline is never trusted above this deflection.
 const REST_CAP: f64 = 0.30;
 /// Candidates may briefly jitter above [`REST_CAP`] while confirming; the
-/// adopted baseline is still clamped to [`REST_CAP`]. Values above this are
+/// smoothed candidate must still be within [`REST_CAP`]. Values above this are
 /// a genuine pull and immediately abandon the candidate.
 const CANDIDATE_CAP: f64 = REST_CAP + 0.05;
 /// How long a corrected trigger must remain pulled before it may block stick
@@ -50,10 +60,18 @@ const CANDIDATE_CAP: f64 = REST_CAP + 0.05;
 /// held pull still blocks long before the 4 s stick-rest hold elapses.
 const HELD_DEBOUNCE_MS: u64 = 120;
 
+/// Advance the observation clock. After a gap or rewind, start a new history.
+fn sample_interval(last_ms: &mut Option<u64>, now_ms: u64) -> Option<u64> {
+    now_ms
+        .checked_sub(last_ms.replace(now_ms)?)
+        .filter(|&dt| dt <= MAX_GAP_MS)
+}
+
 /// Debounces the "trigger is held" signal used to gate stick sampling.
 #[derive(Debug, Clone, Default)]
 pub struct HeldGate {
     since: Option<u64>,
+    last_ms: Option<u64>,
 }
 
 impl HeldGate {
@@ -65,8 +83,10 @@ impl HeldGate {
     /// only after it has stayed pulled for [`HELD_DEBOUNCE_MS`]. Releasing
     /// clears the gate immediately.
     pub fn update(&mut self, now_ms: u64, held: bool) -> bool {
-        if !held {
+        if sample_interval(&mut self.last_ms, now_ms).is_none() || !held {
             self.since = None;
+        }
+        if !held {
             return false;
         }
         let since = *self.since.get_or_insert(now_ms);
@@ -79,13 +99,23 @@ impl HeldGate {
 pub struct TriggerCal {
     /// Rest baseline as deflection fraction `0..1` (0 = fully released).
     rest: f64,
-    /// Whether `rest` has been measured (vs. still a profile/zero default).
+    /// Highest measured rest this session, retained if drift clears.
+    high_rest: f64,
+    /// Distinguish a measured zero from the unknown startup default.
     learned: bool,
     /// Timestamp of the previous observation (time-based smoothing).
     last_ms: Option<u64>,
-    /// Candidate larger resting offset and when its stable hold began.
-    cand: f64,
-    cand_since: Option<u64>,
+    motion: Motion,
+    /// Start time and smoothed value of a possible new resting offset.
+    candidate: Option<(u64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Motion {
+    Tracking,
+    Held,
+    /// Falling from above the rest range; a stable release can reveal drift.
+    Returning,
 }
 
 /// Glitch-guard tuning for [`TriggerGuard`].
@@ -120,8 +150,8 @@ const HOLD_MS: u64 = 100;
 pub struct TriggerGuard {
     /// Last raw samples, newest first.
     hist: [f64; MEDIAN_WINDOW],
-    /// Samples seen so far (`hist` is only meaningful once filled).
-    filled: bool,
+    /// Time of the latest valid sample, if the window has been seeded.
+    last_ms: Option<u64>,
     /// Currently emitted (filtered) deflection.
     out: f64,
     /// A suspect collapse is being bridged.
@@ -134,7 +164,7 @@ impl Default for TriggerGuard {
     fn default() -> Self {
         Self {
             hist: [0.0; MEDIAN_WINDOW],
-            filled: false,
+            last_ms: None,
             out: 0.0,
             holding: false,
             hold_from: 0,
@@ -151,14 +181,28 @@ impl TriggerGuard {
     /// returns the filtered deflection the correction chain should use.
     /// (The status API still shows the *true* raw value for diagnosis.)
     pub fn filter(&mut self, raw: f64, now_ms: u64) -> f64 {
-        if !self.filled {
-            // First sample seeds the window: no history to judge against.
-            self.hist = [raw; MEDIAN_WINDOW];
-            self.filled = true;
-            self.out = raw;
-            return raw;
+        if !(0.0..=1.0).contains(&raw) {
+            return self.out;
         }
-        self.hist = [raw, self.hist[0], self.hist[1]];
+        match sample_interval(&mut self.last_ms, now_ms) {
+            None => {
+                self.hist = [raw; MEDIAN_WINDOW];
+                self.holding = false;
+                self.out = raw;
+                return raw;
+            }
+            Some(0) => {
+                // Use the latest report for this instant only once. A pull
+                // can still register immediately within the same tick.
+                self.hist[0] = raw;
+                if raw >= self.out {
+                    self.holding = false;
+                    self.out = raw;
+                }
+                return self.out;
+            }
+            Some(_) => self.hist = [raw, self.hist[0], self.hist[1]],
+        }
         let med = median3(self.hist);
 
         if self.holding {
@@ -208,14 +252,48 @@ fn median3(mut v: [f64; 3]) -> f64 {
 impl TriggerCal {
     /// Start from a persisted baseline (`0.0` means unknown/unlearned).
     pub fn new(rest: f64) -> Self {
-        let rest = rest.clamp(0.0, REST_CAP);
+        let rest = if rest.is_finite() {
+            rest.clamp(0.0, REST_CAP)
+        } else {
+            0.0
+        };
         Self {
             rest,
+            high_rest: rest,
             learned: rest > 0.0,
             last_ms: None,
-            cand: 0.0,
-            cand_since: None,
+            motion: Motion::Tracking,
+            candidate: None,
         }
+    }
+
+    /// A verified calibration can distinguish true zero from a new profile.
+    pub(crate) fn measured(rest: f64) -> Self {
+        Self {
+            learned: true,
+            ..Self::new(rest)
+        }
+    }
+
+    /// A different preset changes the correction, but the physical trigger
+    /// can still be held. Do not carry over a partially sampled baseline.
+    pub(crate) fn inherit_pull(&mut self, previous: Self, raw: f64) {
+        if previous.learned && self.rest == previous.rest {
+            self.learned = true;
+        }
+        if raw > self.rest + RELEASE_TOL
+            && (previous.motion == Motion::Held
+                || (previous.learned && raw - previous.rest >= PULL_RISE))
+        {
+            self.learned = true;
+            self.motion = Motion::Held;
+        }
+    }
+
+    /// Discard timing evidence without losing a known rest or a held pull.
+    pub(crate) fn interrupt(&mut self) {
+        self.candidate = None;
+        self.last_ms = None;
     }
 
     /// Feed one raw deflection (`0..1`, 0 = fully released, 1 = full pull)
@@ -223,72 +301,112 @@ impl TriggerCal {
     /// value changed — continuous observation is what lets it track drift
     /// appearing, growing, shrinking, or clearing back to zero.
     pub fn observe(&mut self, now_ms: u64, deflection: f64) {
-        if !deflection.is_finite() {
+        self.observe_with_activity(now_ms, deflection, false);
+    }
+
+    /// `active` means *other* controls are in use. Avoid learning even a
+    /// light throttle during play. A reading of zero is always a release.
+    pub fn observe_with_activity(&mut self, now_ms: u64, deflection: f64, active: bool) {
+        if !(0.0..=1.0).contains(&deflection) {
+            self.interrupt();
             return;
         }
-        let d = deflection.clamp(0.0, 1.0);
-        let dt = self.last_ms.map(|prev| now_ms.saturating_sub(prev));
-        self.last_ms = Some(now_ms);
+        let d = deflection;
+        let dt = sample_interval(&mut self.last_ms, now_ms);
+        if dt.is_none() {
+            self.candidate = None;
+        } else if dt == Some(0) && !active {
+            return;
+        }
 
-        // Values clearly above the rest cap are a genuine pull, never rest.
-        // A small margin above the cap keeps sensor noise from aborting a
-        // candidate that sits close to the cap; the learned value itself is
-        // still clamped to REST_CAP.
+        // After drift clears, a firm pull may release back to that offset.
+        // Without this history, easing off to a light throttle is still a pull.
+        self.high_rest = self.high_rest.max(self.rest);
         if d > CANDIDATE_CAP {
-            self.cand_since = None;
+            self.motion = if self.high_rest - self.rest >= PULL_RISE {
+                Motion::Returning
+            } else {
+                Motion::Held
+            };
+            self.candidate = None;
             return;
         }
 
-        let within_band = if self.learned {
-            d <= self.rest + LEARN_WINDOW
-        } else {
-            d <= LEARN_WINDOW
-        };
+        let delta = d - self.rest;
+        if !self.learned || delta <= RELEASE_TOL {
+            if self.motion == Motion::Returning {
+                self.candidate = None;
+            }
+            self.motion = Motion::Tracking;
+        } else if active || (self.motion == Motion::Tracking && delta >= PULL_RISE) {
+            self.motion = Motion::Held;
+        }
+        if (active && d > 0.0)
+            || self.motion == Motion::Held
+            || (self.motion == Motion::Returning && (d - self.high_rest).abs() > PULL_RISE)
+        {
+            self.candidate = None;
+            return;
+        }
 
-        if within_band {
-            self.cand_since = None;
-            if !self.learned {
-                // First released look: trust it directly.
-                self.rest = d.clamp(0.0, REST_CAP);
-                self.learned = true;
-            } else if let Some(dt) = dt.filter(|dt| *dt > 0) {
-                // Rate-independent EMA: tracks both drift growth within the
-                // band and drift clearing/decay back toward zero.
-                let alpha = 1.0 - (-(dt as f64) / TAU_MS).exp();
-                self.rest =
-                    (self.rest + alpha * (d - self.rest)).clamp(0.0, REST_CAP);
+        if self.learned && self.motion == Motion::Tracking {
+            if let Some(dt) = dt.filter(|dt| *dt > 0) {
+                self.track_rest(now_ms, dt, d);
             }
             return;
         }
+        if !self.learned && d <= LEARN_WINDOW {
+            self.rest = d;
+            self.learned = true;
+            self.candidate = None;
+            return;
+        }
 
-        // Higher than the current baseline by more than the learn window.
-        // Could be a finger pulling the trigger, or a trigger that powers up
-        // / suddenly drifts high. Adopt only after it stays stable for the
-        // hold period; real pulls move on and never qualify.
-        match self.cand_since {
-            Some(since) if (d - self.cand).abs() <= REST_TOL => {
-                let alpha = dt
-                    .filter(|dt| *dt > 0)
-                    .map(|dt| 1.0 - (-(dt as f64) / CAND_TAU_MS).exp())
-                    .unwrap_or(1.0);
-                self.cand += alpha * (d - self.cand);
-                if now_ms.saturating_sub(since) >= REST_HOLD_MS {
-                    self.rest = self.cand.clamp(0.0, REST_CAP);
+        // Only startup and release from a firm pull can reach here. Both
+        // require an uninterrupted, stable hold before adopting a high rest.
+        match (self.candidate, dt) {
+            (Some((since, cand)), Some(dt)) if (d - cand).abs() <= REST_TOL => {
+                let alpha = 1.0 - (-(dt as f64) / CAND_TAU_MS).exp();
+                let avg = cand + alpha * (d - cand);
+                if now_ms - since >= REST_HOLD_MS && avg <= REST_CAP {
+                    self.rest = avg;
                     self.learned = true;
-                    self.cand_since = None;
+                    self.motion = Motion::Tracking;
+                    self.candidate = None;
+                } else {
+                    self.candidate = Some((since, avg));
                 }
             }
-            _ => {
-                self.cand = d;
-                self.cand_since = Some(now_ms);
-            }
+            _ => self.candidate = Some((now_ms, d)),
+        }
+    }
+
+    fn track_rest(&mut self, now_ms: u64, dt: u64, d: f64) {
+        let alpha = 1.0 - (-(dt as f64) / TAU_MS).exp();
+        let delta = d - self.rest;
+        if delta <= -PULL_RISE || (self.candidate.is_none() && delta.abs() <= RELEASE_TOL) {
+            // Drift clearing and tiny changes can be followed immediately.
+            self.rest = (self.rest + alpha * delta).clamp(0.0, REST_CAP);
+            self.candidate = None;
+            return;
+        }
+
+        // Smooth through jitter, including dips back to the old baseline.
+        // Keep the applied rest fixed until a ramp has had time to reveal
+        // itself. A pull cancels this candidate before it affects output.
+        let (since, avg) = self.candidate.get_or_insert((now_ms, self.rest));
+        let rising = d - *avg > RAMP_LAG;
+        *avg += alpha * (d - *avg);
+        if now_ms - *since >= RAMP_MS && !rising {
+            self.rest = (*avg).clamp(0.0, REST_CAP);
+            self.candidate = None;
         }
     }
 
     /// Corrected deflection: baseline maps to 0, full pull still maps to 1.
     pub fn apply(&self, deflection: f64) -> f64 {
-        if self.rest <= 0.0 {
-            return deflection.clamp(0.0, 1.0);
+        if !deflection.is_finite() {
+            return 0.0;
         }
         ((deflection - self.rest) / (1.0 - self.rest)).clamp(0.0, 1.0)
     }
@@ -308,6 +426,9 @@ mod tests {
     use super::*;
 
     const DT_MS: u64 = 10;
+    const JITTER: [f64; 10] = [
+        -0.03, 0.02, -0.02, 0.03, 0.0, -0.025, 0.025, 0.01, -0.01, 0.03,
+    ];
 
     /// Feed a constant deflection for `ms`, starting at `start_ms`; returns
     /// the next free timestamp.
@@ -366,10 +487,164 @@ mod tests {
         cal.observe(10, 1.0);
         cal.observe(20, 0.9);
         assert_eq!(cal.rest(), before);
-        // even a mild pull above the learn window is ignored briefly (a
-        // finger resting there is not learned until the long hold elapses)
+        // Easing off to a mild pull still hasn't reached rest.
         cal.observe(30, 0.02 + LEARN_WINDOW + 0.01);
         assert_eq!(cal.rest(), before);
+    }
+
+    #[test]
+    fn steady_light_pulls_from_known_rest_keep_their_output_until_release() {
+        for (rest, pull) in [(0.0, 0.05), (0.02, 0.08), (0.02, 0.18), (0.0, 0.275)] {
+            let mut cal = TriggerCal::new(0.0);
+            let t = feed(&mut cal, 0, 1_000, rest);
+            let t = feed(&mut cal, t, 20_000, pull);
+            assert_eq!(cal.rest(), rest, "held at {pull}");
+            assert!(cal.apply(pull) >= pull - rest);
+            // Easing off to a lighter pull is not yet a release.
+            let t = feed(&mut cal, t, 5_000, rest + 0.03);
+            assert_eq!(cal.rest(), rest);
+            let t = feed(&mut cal, t, 500, rest);
+            feed(&mut cal, t, 4_000, rest + 0.02);
+            assert!((cal.rest() - rest - 0.02).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn ramped_throttle_is_preserved_at_different_poll_rates() {
+        for dt in [5, 16, 100] {
+            for ramp_ms in [1_000, 5_000, 8_000] {
+                let mut cal = TriggerCal::new(0.0);
+                for t in (0..15_000).step_by(dt) {
+                    let pull = 0.10 * ((t as f64 - 1_000.0) / ramp_ms as f64).clamp(0.0, 1.0);
+                    // Slow ramps on an 8-bit trigger look like a staircase.
+                    let d = if ramp_ms == 8_000 {
+                        (pull * 255.0).round() / 255.0
+                    } else {
+                        pull
+                    };
+                    cal.observe(t, d);
+                }
+                assert!(
+                    cal.apply(0.10) > 0.09,
+                    "{ramp_ms} ms ramp at {dt} ms: {cal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activity_protects_even_a_small_throttle_through_quiet_frames() {
+        let mut cal = TriggerCal::new(0.02);
+        for t in (0..10_000).step_by(10) {
+            cal.observe_with_activity(t, 0.05, t < 5_000);
+        }
+        assert_eq!(cal.rest(), 0.02);
+        assert!(cal.apply(0.05) > 0.03);
+        // Release and a quiet spell re-enable ordinary drift tracking.
+        let t = feed(&mut cal, 10_000, 1_000, 0.02);
+        feed(&mut cal, t, 4_000, 0.05);
+        assert!(cal.apply(0.05) < 0.005);
+    }
+
+    #[test]
+    fn activity_cancels_a_pending_startup_offset_and_delays_first_learning() {
+        let mut cal = TriggerCal::new(0.0);
+        let t = feed(&mut cal, 0, 2_000, 0.20);
+        for now in (t..7_000).step_by(10) {
+            cal.observe_with_activity(now, 0.20, true);
+        }
+        assert!(!cal.learned());
+        let t = feed(&mut cal, 7_000, 2_000, 0.20);
+        assert!(!cal.learned());
+        feed(&mut cal, t, 2_000, 0.20);
+        assert_eq!(cal.rest(), 0.20);
+
+        let mut cal = TriggerCal::new(0.0);
+        cal.observe_with_activity(0, 0.05, true);
+        assert_eq!(cal.apply(0.05), 0.05);
+    }
+
+    #[test]
+    fn gradual_trigger_drift_and_a_returning_offset_after_release_are_learned() {
+        let mut cal = TriggerCal::new(0.0);
+        for t in (0..=60_000).step_by(100) {
+            cal.observe(t, 0.20 * t as f64 / 60_000.0);
+        }
+        assert!((cal.rest() - 0.20).abs() < 0.01);
+        let t = feed(&mut cal, 60_100, 4_000, 0.0);
+        assert!(cal.rest() < 0.01);
+        cal.observe(t, 1.0);
+        feed(&mut cal, t + 100, 5_000, 0.20);
+        assert!(cal.apply(0.20) < 0.01);
+    }
+
+    #[test]
+    fn growing_drift_stays_correctable_with_sensor_noise() {
+        // A wobbling pot keeps dipping back to the previous baseline.
+        // Those dips must not restart drift tracking on every cycle.
+        for dt in [5, 16, 100] {
+            let mut cal = TriggerCal::new(0.0);
+            let mut guard = TriggerGuard::new();
+            for (i, t) in (0..=60_000).step_by(dt).enumerate() {
+                let rest = 0.20 * t as f64 / 60_000.0;
+                let raw = (rest + JITTER[i % JITTER.len()]).max(0.0);
+                cal.observe(t, guard.filter(raw, t));
+            }
+            assert!((cal.rest() - 0.20).abs() < 0.02, "{dt}ms: {cal:?}");
+        }
+    }
+
+    #[test]
+    fn easing_off_a_firm_pull_to_a_new_throttle_is_not_a_release() {
+        let mut cal = TriggerCal::new(0.0);
+        let t = feed(&mut cal, 0, 1_000, 0.02);
+        let t = feed(&mut cal, t, 2_000, 0.90);
+        let t = feed(&mut cal, t, 10_000, 0.18);
+        assert_eq!(cal.rest(), 0.02);
+        assert!(cal.apply(0.18) > 0.16);
+        feed(&mut cal, t, 4_000, 0.0);
+        assert!(cal.rest() < 0.005);
+    }
+
+    #[test]
+    fn repeated_timestamp_does_not_replace_a_smoothed_candidate() {
+        let mut cal = TriggerCal::new(0.0);
+        let t = feed(&mut cal, 0, 3_000, 0.20);
+        cal.observe(t - DT_MS, 0.27);
+        cal.observe(t, 0.20);
+        assert_eq!(cal.rest(), 0.20);
+    }
+
+    #[test]
+    fn a_gap_in_monitoring_is_not_a_stable_trigger_hold() {
+        let mut cal = TriggerCal::new(0.0);
+        cal.observe(0, 0.20);
+        cal.observe(20_000, 0.20);
+        assert!(!cal.learned());
+        feed(&mut cal, 20_010, 4_000, 0.20);
+        assert_eq!(cal.rest(), 0.20);
+    }
+
+    #[test]
+    fn invalid_measurements_cannot_establish_or_clear_rest() {
+        let mut cal = TriggerCal::new(f64::NAN);
+        assert_eq!(cal.rest(), 0.0);
+        assert_eq!(cal.apply(f64::NAN), 0.0);
+        let t = feed(&mut cal, 0, 2_500, 0.2);
+        cal.observe(t, f64::NAN);
+        let t = feed(&mut cal, t + DT_MS, 1_000, 0.2);
+        assert!(!cal.learned());
+        let t = feed(&mut cal, t, 3_000, 0.2);
+        feed(&mut cal, t, 4_000, -0.5);
+        assert_eq!(cal.rest(), 0.2);
+    }
+
+    #[test]
+    fn stable_pull_just_above_the_rest_cap_is_not_jitter() {
+        let mut cal = TriggerCal::new(0.0);
+        feed(&mut cal, 0, 10_000, 0.32);
+        assert!(!cal.learned());
+        assert_eq!(cal.apply(0.32), 0.32);
     }
 
     #[test]
@@ -397,11 +672,14 @@ mod tests {
         let mut cal = TriggerCal::new(0.0);
         let mut t = feed(&mut cal, 0, 100, 0.02);
         let early = cal.rest();
-        // rest position slowly wanders upward (within learn window, so
-        // continuous tracking follows it)
+        // A small, stable step below the pull threshold is still drift.
         t = feed(&mut cal, t, 3_000, 0.06);
         assert!(cal.rest() > early, "baseline should follow the drift");
-        assert!((cal.rest() - 0.06).abs() < 0.01, "and converge near it: {}", cal.rest());
+        assert!(
+            (cal.rest() - 0.06).abs() < 0.01,
+            "and converge near it: {}",
+            cal.rest()
+        );
         let _ = t;
     }
 
@@ -463,10 +741,9 @@ mod tests {
         // through the noise instead of restarting forever (which blocked
         // stick auto-recalibration via the held-trigger gate).
         let mut cal = TriggerCal::new(0.0);
-        let noise: [f64; 10] = [-0.03, 0.02, -0.02, 0.03, 0.0, -0.025, 0.025, 0.01, -0.01, 0.03];
         let mut learned_at = None;
         for t in (0..8_000u64).step_by(DT_MS as usize) {
-            let d = (0.275 + noise[(t / DT_MS) as usize % noise.len()]).clamp(0.0, 1.0);
+            let d = (0.275 + JITTER[(t / DT_MS) as usize % JITTER.len()]).clamp(0.0, 1.0);
             cal.observe(t, d);
             if cal.learned() && learned_at.is_none() {
                 learned_at = Some(t);
@@ -474,7 +751,11 @@ mod tests {
         }
         assert!(learned_at.is_some_and(|t| t <= REST_HOLD_MS + 500));
         assert!((cal.rest() - 0.275).abs() < 0.02, "rest = {}", cal.rest());
-        assert!(cal.apply(0.275) < 0.05, "rest output = {}", cal.apply(0.275));
+        assert!(
+            cal.apply(0.275) < 0.05,
+            "rest output = {}",
+            cal.apply(0.275)
+        );
     }
 
     #[test]
@@ -486,6 +767,17 @@ mod tests {
         assert!(!g.update(100, true));
         assert!(g.update(140, true), "sustained hold blocks after debounce");
         assert!(!g.update(145, false), "release clears immediately");
+    }
+
+    #[test]
+    fn held_gate_needs_a_fresh_hold_after_a_clock_change_or_gap() {
+        for restart in [0, 15_000] {
+            let mut g = HeldGate::new();
+            assert!(!g.update(10_000, true));
+            assert!(g.update(10_120, true));
+            assert!(!g.update(restart, true));
+            assert!(g.update(restart + 120, true));
+        }
     }
 
     #[test]
@@ -508,6 +800,41 @@ mod tests {
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    #[test]
+    fn clock_changes_and_gaps_discard_stale_trigger_history() {
+        let mut g = TriggerGuard::new();
+        g.filter(1.0, 10_000);
+        assert_eq!(g.filter(0.0, 10_010), 1.0);
+        assert_eq!(g.filter(0.0, 0), 0.0, "a rewind ends the old dropout hold");
+        assert_eq!(g.filter(1.0, 5), 1.0);
+        assert_eq!(
+            g.filter(0.0, 5_000),
+            0.0,
+            "no contact to bridge across a gap"
+        );
+    }
+
+    #[test]
+    fn repeated_polls_cannot_turn_a_single_down_spike_into_a_release() {
+        let mut g = TriggerGuard::new();
+        g.filter(0.5, 0);
+        for _ in 0..5 {
+            assert_eq!(g.filter(0.4, 5), 0.5);
+        }
+        assert_eq!(g.filter(0.9, 5), 0.9, "upward pulls always pass through");
+    }
+
+    #[test]
+    fn invalid_trigger_samples_do_not_enter_filter_history() {
+        let mut g = TriggerGuard::new();
+        assert_eq!(g.filter(f64::NAN, 0), 0.0);
+        assert_eq!(g.filter(0.2, 5), 0.2);
+        assert_eq!(g.filter(f64::INFINITY, 10), 0.2);
+        assert_eq!(g.filter(1.2, 15), 0.2);
+        assert_eq!(g.filter(0.0, 20), 0.2);
+        assert_eq!(g.filter(0.0, 25), 0.0);
+    }
 
     #[test]
     fn first_sample_passes_through() {
@@ -540,7 +867,11 @@ mod guard_tests {
         assert_eq!(g.filter(0.0, 50), 1.0, "still bridging at 40 ms");
         assert_eq!(g.filter(0.0, 100), 1.0, "still bridging at 90 ms");
         // stays low past the hold: believed as a real release
-        assert_eq!(g.filter(0.0, 120), 0.0, "hold expires ~100 ms after detection");
+        assert_eq!(
+            g.filter(0.0, 120),
+            0.0,
+            "hold expires ~100 ms after detection"
+        );
     }
 
     #[test]
@@ -576,7 +907,11 @@ mod guard_tests {
         // below PULL_MIN → no hold ever engages; the median just needs
         // one sample to flush the old value out of its window
         assert_eq!(g.filter(0.0, 5), 0.4, "one sample of median lag");
-        assert_eq!(g.filter(0.0, 10), 0.0, "tracked immediately, no 100 ms hold");
+        assert_eq!(
+            g.filter(0.0, 10),
+            0.0,
+            "tracked immediately, no 100 ms hold"
+        );
     }
 
     #[test]

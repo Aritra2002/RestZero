@@ -52,7 +52,11 @@ pub fn panel(p: &egui::Painter, rect: Rect) {
 /// Recessed inset well: 12 px radius.
 pub fn inset(p: &egui::Painter, rect: Rect) {
     p.rect_filled(rect, RADIUS_INSET, WELL);
-    p.rect_stroke(rect, RADIUS_INSET, Stroke::new(1.0_f32, Color32::from_rgb(0x1A, 0x22, 0x2C)));
+    p.rect_stroke(
+        rect,
+        RADIUS_INSET,
+        Stroke::new(1.0_f32, Color32::from_rgb(0x1A, 0x22, 0x2C)),
+    );
 }
 
 /// Raised control fill: 10 px radius.
@@ -110,6 +114,7 @@ pub fn panel_header(
 
 /// One custom-painted control with hover/press animation, focus ring and
 /// optional vector icon. The returned response supports tooltips.
+#[allow(clippy::too_many_arguments)]
 pub fn button(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -120,6 +125,7 @@ pub fn button(
     enabled: bool,
     reduced: bool,
 ) -> Response {
+    let enabled = enabled && ui.is_enabled();
     let id = ui.make_persistent_id(("deck-button", id_salt));
     let sense = if enabled {
         Sense::click()
@@ -127,9 +133,21 @@ pub fn button(
         Sense::hover()
     };
     let response = ui.interact(rect, id, sense);
+    let accessible = if label.is_empty() { id_salt } else { label };
+    response.widget_info(|| match style {
+        ButtonStyle::ToggleOn | ButtonStyle::ToggleOff => egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            enabled,
+            style == ButtonStyle::ToggleOn,
+            accessible,
+        ),
+        _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible),
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-    let mut anim = ui
-        .data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
+    let mut anim = ui.data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
     anim.update(
         dt,
         enabled && response.hovered(),
@@ -148,9 +166,17 @@ pub fn button(
             if !enabled {
                 (RAISED, STROKE, TEXT_FAINT)
             } else {
-                let fill = theme::mix(GREEN, Color32::from_rgb(0x8C, 0xF4, 0xB8), 0.28 * anim.hover)
-                    .gamma_multiply(1.0 - 0.06 * anim.press);
-                (fill, theme::mix(GREEN, TEXT, 0.25 * anim.hover), Color32::from_rgb(0x05, 0x14, 0x0B))
+                let fill = theme::mix(
+                    GREEN,
+                    Color32::from_rgb(0x8C, 0xF4, 0xB8),
+                    0.28 * anim.hover,
+                )
+                .gamma_multiply(1.0 - 0.06 * anim.press);
+                (
+                    fill,
+                    theme::mix(GREEN, TEXT, 0.25 * anim.hover),
+                    Color32::from_rgb(0x05, 0x14, 0x0B),
+                )
             }
         }
         ButtonStyle::Ghost => {
@@ -159,13 +185,25 @@ pub fn button(
             } else {
                 let fill = theme::mix(RAISED, Color32::from_rgb(0x23, 0x30, 0x3E), anim.hover);
                 let stroke = theme::mix(STROKE, STROKE_STRONG, anim.hover);
-                (fill.gamma_multiply(1.0 - 0.05 * anim.press), stroke, theme::mix(TEXT_DIM, TEXT, anim.hover))
+                (
+                    fill.gamma_multiply(1.0 - 0.05 * anim.press),
+                    stroke,
+                    theme::mix(TEXT_DIM, TEXT, anim.hover),
+                )
             }
         }
         ButtonStyle::ToggleOn => {
-            let fill = theme::mix(GREEN, Color32::from_rgb(0x8C, 0xF4, 0xB8), 0.24 * anim.hover)
-                .gamma_multiply(1.0 - 0.05 * anim.press);
-            (fill, theme::mix(GREEN, TEXT, 0.25 * anim.hover), Color32::from_rgb(0x05, 0x14, 0x0B))
+            let fill = theme::mix(
+                GREEN,
+                Color32::from_rgb(0x8C, 0xF4, 0xB8),
+                0.24 * anim.hover,
+            )
+            .gamma_multiply(1.0 - 0.05 * anim.press);
+            (
+                fill,
+                theme::mix(GREEN, TEXT, 0.25 * anim.hover),
+                Color32::from_rgb(0x05, 0x14, 0x0B),
+            )
         }
         ButtonStyle::ToggleOff => {
             if !enabled {
@@ -197,21 +235,33 @@ pub fn button(
 
     let text_font = font_medium(12.5);
     let icon_size = 15.0;
-    let gap = if icon.is_some() && !label.is_empty() { 7.0 } else { 0.0 };
+    let gap = if icon.is_some() && !label.is_empty() {
+        7.0
+    } else {
+        0.0
+    };
     let text_w = if label.is_empty() {
         0.0
     } else {
-        p.layout_no_wrap(label.to_owned(), text_font.clone(), fg).size().x
+        p.layout_no_wrap(label.to_owned(), text_font.clone(), fg)
+            .size()
+            .x
     };
     let total = if icon.is_some() { icon_size } else { 0.0 } + gap + text_w;
     let start_x = r.center().x - total * 0.5;
     if let Some(icon) = icon {
-        let ir = Rect::from_center_size(Pos2::new(start_x + icon_size * 0.5, r.center().y), Vec2::splat(icon_size));
+        let ir = Rect::from_center_size(
+            Pos2::new(start_x + icon_size * 0.5, r.center().y),
+            Vec2::splat(icon_size),
+        );
         icons::paint(p, ir, icon, fg, 1.55);
     }
     if !label.is_empty() {
         p.text(
-            Pos2::new(start_x + if icon.is_some() { icon_size + gap } else { 0.0 }, r.center().y),
+            Pos2::new(
+                start_x + if icon.is_some() { icon_size + gap } else { 0.0 },
+                r.center().y,
+            ),
             Align2::LEFT_CENTER,
             label,
             text_font,
@@ -241,9 +291,24 @@ pub fn chip(
 ) -> Response {
     let id = ui.make_persistent_id(("deck-chip", id_salt));
     let response = ui.interact(rect, id, Sense::click());
+    let accessible = match label {
+        "L" => "Left stick history",
+        "R" => "Right stick history",
+        _ => label,
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            active,
+            accessible,
+        )
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-    let mut anim = ui
-        .data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
+    let mut anim = ui.data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
     anim.update(
         dt,
         response.hovered(),
@@ -278,11 +343,22 @@ pub fn chip(
     p.rect_filled(r, 8.0, fill);
     p.rect_stroke(r, 8.0, Stroke::new(1.0_f32, stroke));
     let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
-    let text_w = p.layout_no_wrap(label.to_owned(), mono_medium(9.5), fg).size().x;
+    let text_w = p
+        .layout_no_wrap(label.to_owned(), mono_medium(9.5), fg)
+        .size()
+        .x;
     let total = dot_w + text_w;
     let start = r.center().x - total * 0.5;
     if let Some(color) = dot {
-        p.circle_filled(Pos2::new(start + 3.0, r.center().y), 2.7, if active { color } else { theme::alpha(color, 0.35) });
+        p.circle_filled(
+            Pos2::new(start + 3.0, r.center().y),
+            2.7,
+            if active {
+                color
+            } else {
+                theme::alpha(color, 0.35)
+            },
+        );
     }
     p.text(
         Pos2::new(start + dot_w, r.center().y),
@@ -298,6 +374,7 @@ pub fn chip(
 }
 
 /// Draw a small rounded status badge with optional icon or dot.
+#[allow(clippy::too_many_arguments)]
 pub fn badge(
     p: &egui::Painter,
     center: Pos2,
@@ -311,7 +388,11 @@ pub fn badge(
 ) {
     let font = mono_medium(9.5);
     let tw = p.layout_no_wrap(text.to_owned(), font.clone(), fg).size().x;
-    let lead = if icon.is_some() || dot.is_some() { 14.0 } else { 0.0 };
+    let lead = if icon.is_some() || dot.is_some() {
+        14.0
+    } else {
+        0.0
+    };
     let w = tw + lead + 18.0;
     let rect = Rect::from_center_size(center, Vec2::new(w, 22.0));
     let f = theme::alpha(fill, (fill.a() as f32 / 255.0) * alpha_mul);
@@ -329,7 +410,11 @@ pub fn badge(
             1.5,
         );
     } else if let Some(c) = dot {
-        p.circle_filled(Pos2::new(start + 4.0, center.y), 2.8, theme::alpha(c, alpha_mul));
+        p.circle_filled(
+            Pos2::new(start + 4.0, center.y),
+            2.8,
+            theme::alpha(c, alpha_mul),
+        );
     }
     p.text(
         Pos2::new(start + lead, center.y),
@@ -364,11 +449,16 @@ pub fn hairline(p: &egui::Painter, a: Pos2, b: Pos2, color: Color32) {
 }
 
 /// Update an interaction value stored in egui temp memory without painting.
-pub fn tick_interaction(ui: &mut egui::Ui, id_salt: &str, hovered: bool, pressed: bool, reduced: bool) -> Interaction {
+pub fn tick_interaction(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    hovered: bool,
+    pressed: bool,
+    reduced: bool,
+) -> Interaction {
     let id = ui.make_persistent_id(("deck-anim", id_salt));
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
-    let mut anim = ui
-        .data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
+    let mut anim = ui.data_mut(|d| d.get_temp::<Interaction>(id).unwrap_or_default());
     anim.update(dt, hovered, pressed, reduced);
     ui.data_mut(|d| d.insert_temp(id, anim));
     anim

@@ -16,7 +16,7 @@
 pub mod console;
 #[cfg(windows)]
 pub mod driver;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod pad;
 #[cfg(windows)]
 pub mod xinput;
@@ -25,373 +25,335 @@ pub mod xinput;
 // any OS compiles it so `cargo test` exercises its unit tests here.
 pub mod pipeline;
 
+#[cfg(windows)]
+mod engine;
+#[cfg(windows)]
+pub use engine::{run_embedded, run_engine};
+
+/// An authorized installer is a separate Windows process. Stop waiting on
+/// shutdown or timeout without interrupting a driver install in progress.
+#[cfg(any(windows, test))]
+fn wait_for_installer(
+    shutdown: &std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+    mut wait: impl FnMut(u32) -> Result<Option<u32>, String>,
+) -> Result<u32, String> {
+    let start = std::time::Instant::now();
+    while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err("Waiting for the ViGEmBus installer timed out.".into());
+        }
+        if let Some(code) = wait(left.as_millis().clamp(1, 250) as u32)? {
+            return Ok(code);
+        }
+    }
+    Err("RestZero is shutting down".into())
+}
+
+/// Either the permission prompt or the unplug of an unclaimed target can
+/// block. Bound both after every live controller has been released and saved.
+#[cfg(any(windows, test))]
+fn finish_attachment(cleanup: impl FnOnce() + Send + 'static, timeout: std::time::Duration) {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        cleanup();
+        let _ = done.send(());
+    });
+    if finished.recv_timeout(timeout).is_err() {
+        eprintln!("RestZero: stopped waiting for virtual controller setup.");
+    }
+}
+
+// Physical devices and ViGEm targets share the four XInput user slots.
+#[cfg(any(windows, test))]
+fn can_attach(monitor: bool, physical: usize, outputs: usize) -> bool {
+    !monitor && physical > outputs && physical + outputs < 4
+}
+
+/// Plugging can block inside the driver. Once handed off, all notification
+/// requests (including the first) belong to the long-lived input thread.
+#[cfg(any(windows, test))]
+enum Attachment<T> {
+    Plugging(std::thread::JoinHandle<Result<T, String>>),
+    Identifying(T, std::time::Instant),
+}
+
+#[cfg(any(windows, test))]
+impl<T> Attachment<T> {
+    fn advance(
+        self,
+        now: std::time::Instant,
+        ready: impl FnOnce(&mut T) -> Result<bool, String>,
+    ) -> std::ops::ControlFlow<Result<T, String>, Self> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let (mut pad, deadline) = match self {
+            Self::Plugging(job) if !job.is_finished() => return Continue(Self::Plugging(job)),
+            Self::Plugging(job) => match job.join() {
+                Ok(Ok(pad)) => (pad, now + std::time::Duration::from_millis(500)),
+                Ok(Err(reason)) => return Break(Err(reason)),
+                Err(_) => return Break(Err("Virtual controller setup stopped.".into())),
+            },
+            Self::Identifying(pad, deadline) => (pad, deadline),
+        };
+        match ready(&mut pad) {
+            Ok(true) => Break(Ok(pad)),
+            Ok(false) if now < deadline => Continue(Self::Identifying(pad, deadline)),
+            Ok(false) => Break(Err(
+                "Cannot verify the virtual controller's XInput slot.".into()
+            )),
+            Err(reason) => Break(Err(reason)),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn safe_route(slot: Option<u32>, physical: &[u32], outputs: &[u32]) -> bool {
+    slot.is_some_and(|i| i < 4 && !physical.contains(&i) && !outputs.contains(&i))
+}
+
+/// Keep a retiring target out of this tick's physical input poll, including
+/// a newly attached one that Windows assigned to a just-disconnected pad.
+#[cfg(any(windows, test))]
+fn reserve_output(
+    slot: Option<u32>,
+    physical: &[u32],
+    outputs: &mut Vec<u32>,
+    visible: impl FnOnce(u32) -> bool,
+) -> bool {
+    let valid = safe_route(slot, physical, outputs);
+    if let Some(i) = slot.filter(|i| *i < 4 && !outputs.contains(i)) {
+        outputs.push(i);
+    }
+    valid && slot.is_some_and(visible)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum InputRoute {
+    Poll,
+    Wait,
+    Detach,
+}
+
+/// Even a previously physical slot can now contain an unassigned ViGEm
+/// target. Never pass a report from it to the calibration pipeline.
+#[cfg(any(windows, test))]
+fn input_route(slot: u32, outputs: &[u32], plugging: bool) -> InputRoute {
+    if outputs.contains(&slot) {
+        InputRoute::Detach
+    } else if plugging {
+        InputRoute::Wait
+    } else {
+        InputRoute::Poll
+    }
+}
+
+#[cfg(any(windows, test))]
+fn has_motors(speeds: Option<(u16, u16)>) -> bool {
+    speeds != Some((0, 0))
+}
+
 /// True when a poll must be pushed to the virtual pad: either the physical
 /// input changed or the corrector produced a new output (e.g. auto-calibration
-/// committed while the raw stick/trigger stayed still).
+/// committed while the raw stick/trigger stayed still). Probe an idle target
+/// once a second so a driver failure cannot leave a stale active status.
 #[cfg(any(windows, test))]
 fn output_needs_emit(
     last_raw: Option<pipeline::RawPad>,
     raw: pipeline::RawPad,
     last_corrected: Option<pipeline::CorrectedPad>,
     corrected: pipeline::CorrectedPad,
+    quiet: std::time::Duration,
 ) -> bool {
-    last_raw != Some(raw) || last_corrected != Some(corrected)
-}
-
-/// Run the fix engine until `shutdown` is set. Owns the status API server
-/// (`127.0.0.1:8477`) — the dashboard, in-process or separate, connects to it.
-///
-/// `monitor = true` runs without ViGEmBus: no driver install, no virtual
-/// pad. Dashboard, calibration and profiles all work; games keep seeing
-/// the raw controller. If the driver is missing/declined and
-/// `monitor = false`, the engine also falls back to monitor mode instead
-/// of exiting — the app stays usable entirely driver-free.
-#[cfg(windows)]
-pub fn run_engine(
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    monitor: bool,
-) -> Result<(), String> {
-    // Status API for the dashboard — same contract as the Linux daemon.
-    let shared = restzero_core::status::Shared::new();
-    restzero_core::status::spawn(shared.clone());
-
-    let result = engine_loop(&shared, shutdown, monitor);
-    if let Err(e) = &result {
-        // The status server thread outlives this function — reveal the
-        // console (it starts hidden) and publish the reason so the
-        // dashboard shows "engine stopped" instead of implying it is
-        // still running.
-        crate::console::show();
-        shared.publish(restzero_core::status::Status {
-            device: "engine stopped — see console".into(),
-            console: Some(crate::console::is_visible()),
-            ..Default::default()
-        });
-        eprintln!("RestZero: {e}");
-    }
-    result
-}
-
-#[cfg(windows)]
-struct Device {
-    slot: u32,
-    pipe: pipeline::Pipeline,
-    pad: Option<pad::VirtualPad>,
-    last_sent: Option<pipeline::RawPad>,
-    /// Last corrected frame actually pushed to the virtual pad — also
-    /// changes after auto-calibration commits with unchanged raw input, so
-    /// games see the newly corrected state rather than a stale frame.
-    last_corrected: Option<pipeline::CorrectedPad>,
-    /// Dashboard tap-latch: presses linger ~250 ms so a quick click is
-    /// never invisible at any poll rate.
-    latched: u16,
-    last_change: std::time::Instant,
-    /// When this controller last produced input — the dashboard shows the
-    /// one that was touched most recently.
-    last_active: std::time::Instant,
-}
-
-#[cfg(windows)]
-fn engine_loop(
-    shared: &std::sync::Arc<restzero_core::status::Shared>,
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    monitor: bool,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-
-    let mut monitor = monitor;
-    if monitor {
-        eprintln!("RestZero: MONITOR MODE — no virtual pad; games keep the raw input.");
-    }
-    // One spare pad is created up front — this is where the first-run
-    // driver install (the single UAC prompt) happens, and it is handed
-    // to the first physical controller that appears.
-    let mut spare: Option<pad::VirtualPad> = None;
-    if !monitor {
-        match pad::VirtualPad::new() {
-            Ok(p) if p.user_index().is_some() => spare = Some(p),
-            Ok(p) => {
-                eprintln!("RestZero: the virtual pad got no XInput slot — monitor mode.");
-                drop(p);
-                monitor = true;
-            }
-            Err(e) => {
-                eprintln!("RestZero: {e}");
-                eprintln!(
-                    "RestZero: continuing in MONITOR MODE — dashboard and calibration work,"
-                );
-                eprintln!("RestZero: but games still see the raw pad. Run again and");
-                eprintln!("RestZero: approve the Windows prompt to enable the fix.");
-                monitor = true;
-            }
-        }
-    }
-
-    let config_dir = restzero_core::profile::default_dir();
-    let mut devices: Vec<Device> = Vec::new();
-    let start = Instant::now();
-    let mut last_publish = Instant::now();
-    let mut last_pub_buttons: Option<u16> = None;
-    let mut wait_log = Instant::now();
-    let mut last_hb = Instant::now();
-    eprintln!("RestZero: watching for physical XInput controllers…");
-
-    while !shutdown.load(Ordering::SeqCst) {
-        // --- discover / attach / detach ------------------------------
-        if let Some(p) = spare.as_mut() {
-            p.refresh_index();
-        }
-        for d in &mut devices {
-            if let Some(p) = d.pad.as_mut() {
-                p.refresh_index();
-            }
-        }
-        let virt: Vec<u32> = devices
-            .iter()
-            .filter_map(|d| d.pad.as_ref().and_then(|p| p.user_index()))
-            .chain(spare.as_ref().and_then(|p| p.user_index()))
-            .collect();
-        let present = xinput::connected_slots(&virt);
-
-        // Detach controllers that went away: save the profile, keep the
-        // virtual pad as the spare for an instant reconnect (dropped —
-        // i.e. unplugged — if the spare slot is already taken).
-        let mut i = 0;
-        while i < devices.len() {
-            if !present.contains(&devices[i].slot) {
-                let mut d = devices.swap_remove(i);
-                let _ = d.pipe.save();
-                if spare.is_none() {
-                    spare = d.pad.take();
-                }
-                eprintln!(
-                    "RestZero: controller on XInput slot {} disconnected; waiting…",
-                    d.slot
-                );
-            } else {
-                i += 1;
-            }
-        }
-
-        // Attach newly connected controllers. Every controller gets its
-        // own profile AND its own virtual pad — each one is checked and
-        // auto-calibrated for drift independently.
-        for &slot in &present {
-            if devices.iter().any(|d| d.slot == slot) {
-                continue;
-            }
-            let key = format!("xinput:slot{slot}");
-            let pipe = pipeline::Pipeline::new(config_dir.clone(), key)
-                .map_err(|e| format!("profile load: {e}"))?;
-            let mut new_pad: Option<pad::VirtualPad> = None;
-            if !monitor {
-                // XInput has 4 slots total — physical + virtual must fit.
-                let need_new = spare.is_none();
-                let fits = virt.len() + present.len() + usize::from(need_new)
-                    <= xinput::XUSER_MAX_COUNT as usize;
-                if fits {
-                    let cand = match spare.take() {
-                        Some(p) => Some(p),
-                        None => match pad::VirtualPad::new() {
-                            Ok(p) => Some(p),
-                            Err(e) => {
-                                eprintln!("RestZero: {e}");
-                                eprintln!(
-                                    "RestZero: continuing in MONITOR MODE — dashboard and"
-                                );
-                                eprintln!(
-                                    "RestZero: calibration work, but games see the raw pad."
-                                );
-                                monitor = true;
-                                None
-                            }
-                        },
-                    };
-                    match cand {
-                        Some(p) if p.user_index().is_some() => new_pad = Some(p),
-                        Some(p) => {
-                            eprintln!(
-                                "RestZero: virtual pad got no XInput slot — monitor mode for slot {slot}."
-                            );
-                            drop(p);
-                        }
-                        None => {}
-                    }
-                } else {
-                    eprintln!(
-                        "RestZero: no free XInput slot for a virtual pad — slot {slot} runs in monitor mode."
-                    );
-                }
-            }
-            eprintln!(
-                "RestZero: tracking XInput slot {slot} (key xinput:slot{slot}){}",
-                if new_pad.is_some() { "" } else { " [monitor]" }
-            );
-            devices.push(Device {
-                slot,
-                pipe,
-                pad: new_pad,
-                last_sent: None,
-                last_corrected: None,
-                latched: 0,
-                last_change: Instant::now(),
-                last_active: Instant::now(),
-            });
-        }
-
-        // --- drive every controller ----------------------------------
-        let cmd = shared.take_commands();
-        let now = Instant::now();
-        let now_ms = start.elapsed().as_millis() as u64;
-        let mut console_changed = false;
-        if cmd.console_toggle {
-            crate::console::toggle();
-            console_changed = true;
-        }
-        let mut best: Option<(usize, Instant)> = None;
-        for (idx, d) in devices.iter_mut().enumerate() {
-            let Some(raw) = xinput::poll_slot(d.slot) else {
-                continue; // vanished mid-tick; detached on the next tick
-            };
-            // Dashboard commands apply to every connected controller.
-            if cmd.recalibrate {
-                d.pipe.force_recenter();
-            }
-            if cmd.reset {
-                d.pipe.reset_profile();
-            }
-            if cmd.rescue_lx_toggle {
-                let on = !d.pipe.rescue_lx();
-                d.pipe.set_rescue_lx(on);
-            }
-            if cmd.rescue_ly_toggle {
-                let on = !d.pipe.rescue_ly();
-                d.pipe.set_rescue_ly(on);
-            }
-            if cmd.rescue_rx_toggle {
-                let on = !d.pipe.rescue_rx();
-                d.pipe.set_rescue_rx(on);
-            }
-            if cmd.rescue_ry_toggle {
-                let on = !d.pipe.rescue_ry();
-                d.pipe.set_rescue_ry(on);
-            }
-
-            // Tap latch: a press keeps glowing ~250 ms after release so
-            // the dashboard shows every click, however quick.
-            let prev_buttons = d.last_sent.map(|s| s.buttons);
-            if prev_buttons != Some(raw.buttons) {
-                if raw.buttons != 0 {
-                    d.latched |= raw.buttons;
-                }
-                d.last_change = now;
-            }
-            if d.last_change.elapsed() >= Duration::from_millis(250) {
-                d.latched = 0;
-            }
-
-            if d.last_sent != Some(raw) {
-                d.last_active = now;
-            }
-            let corrected = d.pipe.push(raw, now_ms);
-            if output_needs_emit(d.last_sent, raw, d.last_corrected, corrected) {
-                let mut pad_err = None;
-                if let Some(v) = d.pad.as_mut() {
-                    if let Err(e) = v.update(&corrected) {
-                        pad_err = Some(e);
-                    }
-                }
-                if let Some(e) = pad_err {
-                    eprintln!("RestZero: virtual pad error ({e}); dropping it (slot {})", d.slot);
-                    d.pad = None;
-                }
-                d.last_sent = Some(raw);
-                d.last_corrected = Some(corrected);
-            }
-
-            if best.map_or(true, |(_, t)| d.last_active > t) {
-                best = Some((idx, d.last_active));
-            }
-        }
-
-        // --- publish the dashboard snapshot --------------------------
-        let sel = best.map(|(i, _)| i);
-        let display = sel.map(|i| {
-            let d = &devices[i];
-            d.last_sent.map(|s| s.buttons).unwrap_or(0) | d.latched
-        });
-        if devices.is_empty() {
-            // Heartbeat: proves the engine is alive even with no controller
-            // attached (the footer uptime keeps ticking; if it freezes,
-            // the engine is gone).
-            last_pub_buttons = None;
-            if console_changed || last_hb.elapsed() >= Duration::from_millis(500) {
-                shared.publish(restzero_core::status::Status {
-                    device: "engine running — waiting for controller".into(),
-                    console: Some(crate::console::is_visible()),
-                    uptime_sec: start.elapsed().as_secs(),
-                    ..Default::default()
-                });
-                last_hb = now;
-            }
-            // The console would otherwise sit silent forever — nag with
-            // actionable pairing advice every 10 s.
-            if wait_log.elapsed() >= Duration::from_secs(10) {
-                eprintln!(
-                    "RestZero: still waiting for a controller — turn it on (pair it in \
-                     Windows Bluetooth settings first; it can't stay connected to your \
-                     phone at the same time) or plug it in via USB."
-                );
-                wait_log = now;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        } else {
-            // Immediate publish when the displayed buttons change (a tap
-            // must show up instantly), otherwise at 30 Hz.
-            if display != last_pub_buttons
-                || console_changed
-                || last_publish.elapsed() >= Duration::from_millis(33)
-            {
-                if let Some(i) = sel {
-                    let d = &devices[i];
-                    let name = if devices.len() > 1 {
-                        format!("{} controllers — showing slot {}", devices.len(), d.slot)
-                    } else {
-                        format!("Xbox controller (XInput slot {})", d.slot)
-                    };
-                    let mut st = d.pipe.status(&name, start.elapsed().as_secs());
-                    st.buttons = display.map(|b| b as u32);
-                    st.console = Some(crate::console::is_visible());
-                    if d.pad.is_none() {
-                        // Monitor mode: say it where the dashboard shows it.
-                        st.virtual_node =
-                            "monitor mode — no virtual pad; games see raw input".into();
-                    }
-                    shared.publish(st);
-                }
-                last_publish = now;
-                last_pub_buttons = display;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    // --- shutdown ----------------------------------------------------
-    for d in &mut devices {
-        let _ = d.pipe.save();
-    }
-    devices.clear(); // pads unplug via Drop
-    drop(spare);
-    shared.publish(restzero_core::status::Status::default());
-    eprintln!("RestZero: exited");
-    Ok(())
+    last_raw != Some(raw)
+        || last_corrected != Some(corrected)
+        || quiet >= std::time::Duration::from_secs(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pipeline::{CorrectedPad, RawPad};
+    use std::time::Duration;
+
+    #[test]
+    fn installer_wait_stops_on_shutdown_or_timeout_and_preserves_the_exit_code() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shutdown = AtomicBool::new(false);
+        let mut waits = 0;
+        let result = wait_for_installer(&shutdown, Duration::from_secs(1), |ms| {
+            assert!((1..=250).contains(&ms));
+            waits += 1;
+            shutdown.store(true, Ordering::Release);
+            Ok(None)
+        });
+        assert!(result.unwrap_err().contains("shutting down"));
+        assert_eq!(waits, 1);
+
+        shutdown.store(false, Ordering::Release);
+        let timeout = wait_for_installer(&shutdown, Duration::ZERO, |_| panic!("already expired"));
+        assert!(timeout.unwrap_err().contains("timed out"));
+        let completed = wait_for_installer(&shutdown, Duration::from_secs(1), |_| Ok(Some(3010)));
+        assert_eq!(completed, Ok(3010));
+        let failed = wait_for_installer(&shutdown, Duration::from_secs(1), |_| {
+            Err("read failed".into())
+        });
+        assert_eq!(failed, Err("read failed".into()));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_a_driver_prompt() {
+        use std::sync::mpsc;
+        let (answer, prompt) = mpsc::channel();
+        let worker = std::thread::spawn(move || prompt.recv());
+        let (done, finished) = mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            finish_attachment(move || drop(worker.join()), Duration::from_millis(25));
+            done.send(()).unwrap();
+        });
+        let exited = finished.recv_timeout(Duration::from_secs(1)).is_ok();
+        answer.send(()).unwrap();
+        cleanup.join().unwrap();
+        assert!(exited, "an unanswered UAC prompt blocked shutdown");
+    }
+
+    #[test]
+    fn shutdown_drops_an_unclaimed_virtual_target() {
+        let (target, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || target);
+        finish_attachment(move || drop(worker.join()), Duration::from_secs(1));
+        assert_eq!(
+            released.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn shutdown_deadline_includes_unplugging_an_unclaimed_target() {
+        use std::sync::mpsc;
+
+        struct Target(mpsc::Receiver<()>);
+        impl Drop for Target {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || Target(wait));
+        let (done, finished) = mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            finish_attachment(move || drop(worker.join()), Duration::from_millis(25));
+            done.send(()).unwrap();
+        });
+        let exited = finished.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        cleanup.join().unwrap();
+        assert!(exited, "a blocked unplug kept the desktop running");
+    }
+
+    #[test]
+    fn recovery_requires_a_spare_slot_and_never_runs_in_explicit_monitor_mode() {
+        assert!(!can_attach(true, 1, 0));
+        assert!(!can_attach(false, 0, 0), "no phantom controller on startup");
+        assert!(!can_attach(false, 3, 1));
+        assert!(!can_attach(false, 4, 0));
+        assert!(can_attach(false, 2, 1));
+    }
+
+    #[test]
+    fn even_a_conflicting_new_virtual_slot_is_excluded_from_the_input_poll() {
+        let mut outputs = vec![3];
+        let present = |_| true;
+        assert!(!reserve_output(Some(1), &[0, 1], &mut outputs, present));
+        assert!(outputs.contains(&1));
+        assert!(!reserve_output(Some(3), &[0, 1], &mut outputs, present));
+        assert!(!reserve_output(None, &[0, 1], &mut outputs, present));
+        assert!(!reserve_output(Some(7), &[0, 1], &mut outputs, present));
+        assert!(reserve_output(Some(2), &[0, 1], &mut outputs, present));
+        assert_eq!(outputs, [3, 1, 2]);
+    }
+
+    #[test]
+    fn an_idle_target_lost_to_xinput_is_retired_before_rescanning() {
+        let physical = [0, 1];
+        let mut outputs = vec![3];
+        // A quiet ViGEm listener retains the last LED even when the XInput
+        // device is no longer accessible. Keep it excluded during unplug.
+        let visible = [0, 1, 3];
+        assert!(
+            !reserve_output(Some(2), &physical, &mut outputs, |i| visible.contains(&i)),
+            "only {visible:?} remain visible to XInput"
+        );
+        assert_eq!(outputs, [3, 2]);
+        assert_eq!(input_route(2, &outputs, false), InputRoute::Detach);
+    }
+
+    #[test]
+    fn output_requires_a_valid_distinct_virtual_index() {
+        assert!(!safe_route(None, &[0, 1], &[]));
+        assert!(!safe_route(Some(4), &[0, 1], &[]));
+        assert!(!safe_route(Some(0), &[0, 1], &[]));
+        assert!(!safe_route(Some(3), &[0, 1], &[3]));
+        assert!(safe_route(Some(2), &[0, 1], &[3]));
+    }
+
+    #[test]
+    fn never_sample_a_slot_reused_by_a_target_while_its_worker_is_suspended() {
+        // A's physical slot 0 disappears just after B's target plugs in. It
+        // can now contain that target, even before its first LED report.
+        let physical = [0, 1];
+        let mut outputs = vec![2];
+        let plugging = true;
+        assert_eq!(input_route(0, &outputs, plugging), InputRoute::Wait);
+        assert!(!reserve_output(Some(0), &physical, &mut outputs, |_| true));
+        assert_eq!(input_route(0, &outputs, false), InputRoute::Detach);
+        assert_eq!(input_route(1, &outputs, false), InputRoute::Poll);
+    }
+
+    #[test]
+    fn notification_listener_starts_on_the_input_thread_and_waits_for_a_slot() {
+        use std::ops::ControlFlow::{Break, Continue};
+        use std::sync::mpsc;
+
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            Ok(std::thread::current().id())
+        });
+        let now = std::time::Instant::now();
+        let pending = Attachment::Plugging(worker);
+        let Continue(mut pending) = pending.advance(now, |_| panic!("target still plugging"))
+        else {
+            panic!("worker has not handed off its target");
+        };
+        release.send(()).unwrap();
+        let mut armed = false;
+        while !armed {
+            assert!(now.elapsed() < Duration::from_secs(1));
+            let Continue(next) = pending.advance(now, |issuer| {
+                assert_ne!(*issuer, std::thread::current().id());
+                armed = true;
+                Ok(false)
+            }) else {
+                panic!("no LED notification yet");
+            };
+            pending = next;
+            std::thread::yield_now();
+        }
+        assert!(matches!(pending.advance(now, |_| Ok(true)), Break(Ok(_))));
+        let expired = Attachment::Identifying((), now);
+        assert!(matches!(expired.advance(now, |_| Ok(false)), Break(Err(_))));
+    }
+
+    #[test]
+    fn rumble_requires_a_physical_motor_when_capabilities_are_known() {
+        assert!(!has_motors(Some((0, 0))));
+        assert!(has_motors(Some((65535, 0))));
+        assert!(has_motors(Some((0, 65535))));
+        assert!(has_motors(None), "old drivers can omit capabilities");
+    }
 
     #[test]
     fn emits_when_either_raw_or_corrected_state_changes() {
@@ -404,13 +366,28 @@ mod tests {
             ..Default::default()
         };
         // First frame always emits.
-        assert!(output_needs_emit(None, raw, None, corrected));
+        assert!(output_needs_emit(
+            None,
+            raw,
+            None,
+            corrected,
+            Duration::ZERO
+        ));
         // Same raw AND same corrected output: no redundant pad write.
         assert!(!output_needs_emit(
             Some(raw),
             raw,
             Some(corrected),
-            corrected
+            corrected,
+            Duration::from_millis(5)
+        ));
+        // An idle physical pad must still detect a missing virtual target.
+        assert!(output_needs_emit(
+            Some(raw),
+            raw,
+            Some(corrected),
+            corrected,
+            Duration::from_secs(1)
         ));
         // Raw unchanged, but auto-calibration changed the corrected state:
         // the new output must reach the pad instead of staying stale.
@@ -422,7 +399,8 @@ mod tests {
             Some(raw),
             raw,
             Some(corrected),
-            recentered
+            recentered,
+            Duration::from_millis(5)
         ));
         // Raw changed (even if the corrected result happens to match old).
         let raw2 = RawPad {
@@ -433,7 +411,8 @@ mod tests {
             Some(raw),
             raw2,
             Some(corrected),
-            corrected
+            corrected,
+            Duration::from_millis(5)
         ));
     }
 }

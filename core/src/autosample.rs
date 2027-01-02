@@ -100,10 +100,7 @@ pub enum Reject {
     TooFewSamples(usize),
     /// Proposal moved more than `jump_max`; a matching proposal in the next
     /// window will be accepted as genuine drift.
-    Jump {
-        proposed: (f64, f64),
-        max_step: f64,
-    },
+    Jump { proposed: (f64, f64), max_step: f64 },
 }
 
 #[derive(Debug)]
@@ -131,7 +128,15 @@ pub struct AutoSampler {
 const PENDING_TTL_MS: u64 = 30_000;
 
 impl AutoSampler {
-    pub fn new(cfg: AutoConfig, rest_cfg: RestConfig) -> Self {
+    pub fn new(mut cfg: AutoConfig, rest_cfg: RestConfig) -> Self {
+        // Invalid floating-point bounds would bypass the jump check or
+        // panic in clamp. Keep the sampler within the calibrator's range.
+        if !(0.0..=MAX_CENTER).contains(&cfg.cumulative_max) {
+            cfg.cumulative_max = MAX_CENTER;
+        }
+        if !cfg.jump_max.is_finite() || cfg.jump_max < 0.0 {
+            cfg.jump_max = AutoConfig::default().jump_max;
+        }
         Self {
             cfg,
             rest: RestDetector::new(rest_cfg),
@@ -147,10 +152,17 @@ impl AutoSampler {
         self.center
     }
 
+    pub(crate) fn moving(&self) -> bool {
+        self.rest.moving()
+    }
+
     /// Force a center (e.g. loading a saved profile). Clears transient state.
     pub fn set_center(&mut self, center: (f64, f64)) {
         let c = self.cfg.cumulative_max;
-        self.center = (center.0.clamp(-c, c), center.1.clamp(-c, c));
+        let clean = |v: f64| if v.is_finite() { v.clamp(-c, c) } else { 0.0 };
+        self.center = (clean(center.0), clean(center.1));
+        self.rest.reset();
+        self.last_update_ms = None;
         self.pending = None;
         self.buf.clear();
         self.phase = Phase::Tracking;
@@ -159,22 +171,37 @@ impl AutoSampler {
     /// Feed one raw normalized sample. `buttons` = any button/trigger held
     /// (corrected trigger deflection, so trigger drift is not "held").
     pub fn push(&mut self, now_ms: u64, raw: (f64, f64), buttons: bool) -> Event {
+        let prev = self.rest.last_ms();
+        if prev.or(self.last_update_ms).is_some_and(|t| now_ms < t) {
+            self.last_update_ms = None;
+        }
+        if !self.rest.update(now_ms, raw, buttons) {
+            // A recent proposal survives brief motion/buttons. It cannot
+            // confirm an observation on a new timeline or after data loss.
+            if !self.rest.has_prior_sample()
+                || self
+                    .pending
+                    .is_some_and(|(_, _, at)| now_ms.saturating_sub(at) > PENDING_TTL_MS)
+            {
+                self.pending = None;
+            }
+            if self.phase == Phase::Tracking {
+                return Event::Idle;
+            }
+            self.phase = Phase::Tracking;
+            self.buf.clear();
+            return Event::Interrupted;
+        }
+        // Multiple events within one millisecond cannot fill a window or
+        // overweight a single instant in the median.
+        if prev == Some(now_ms) {
+            return match self.phase {
+                Phase::Tracking => Event::Idle,
+                Phase::Sampling { .. } => Event::Sampling,
+            };
+        }
         match self.phase {
             Phase::Tracking => {
-                let at_rest = self.rest.update(now_ms, raw, buttons);
-                if !at_rest {
-                    // Motion/buttons abort the current window, but keep a
-                    // recent jump proposal alive: a real drifting stick can
-                    // be briefly handled between sampling windows and must
-                    // still be confirmed instead of restarting forever.
-                    if self
-                        .pending
-                        .is_some_and(|(_, _, at)| now_ms.saturating_sub(at) > PENDING_TTL_MS)
-                    {
-                        self.pending = None;
-                    }
-                    return Event::Idle;
-                }
                 if let Some(t) = self.last_update_ms {
                     let elapsed = now_ms.saturating_sub(t);
                     if elapsed < self.cfg.min_interval_ms {
@@ -189,18 +216,6 @@ impl AutoSampler {
                 Event::RestDetected
             }
             Phase::Sampling { started_ms } => {
-                let at_rest = self.rest.update(now_ms, raw, buttons);
-                if !at_rest {
-                    self.phase = Phase::Tracking;
-                    self.buf.clear();
-                    if self
-                        .pending
-                        .is_some_and(|(_, _, at)| now_ms.saturating_sub(at) > PENDING_TTL_MS)
-                    {
-                        self.pending = None;
-                    }
-                    return Event::Interrupted;
-                }
                 self.buf.push(raw);
                 if now_ms.saturating_sub(started_ms) < self.cfg.window_ms {
                     return Event::Sampling;
@@ -268,10 +283,7 @@ impl AutoSampler {
         self.last_update_ms = Some(now_ms);
         let old = self.center;
         self.center = proposed;
-        Event::Updated {
-            old,
-            new: proposed,
-        }
+        Event::Updated { old, new: proposed }
     }
 }
 
@@ -287,13 +299,7 @@ mod tests {
     }
 
     /// Feed a constant (noisy) stream for `ms`, returning all events.
-    fn feed(
-        s: &mut AutoSampler,
-        start: u64,
-        ms: u64,
-        value: f64,
-        buttons: bool,
-    ) -> Vec<Event> {
+    fn feed(s: &mut AutoSampler, start: u64, ms: u64, value: f64, buttons: bool) -> Vec<Event> {
         let mut out = Vec::new();
         for t in (start..start + ms).step_by(DT as usize) {
             let jitter = ((t % 37) as f64) / 3_700.0 - 0.005; // ±0.5%
@@ -302,13 +308,7 @@ mod tests {
         out
     }
 
-    fn feed_xy(
-        s: &mut AutoSampler,
-        start: u64,
-        ms: u64,
-        x: f64,
-        y: f64,
-    ) -> Vec<Event> {
+    fn feed_xy(s: &mut AutoSampler, start: u64, ms: u64, x: f64, y: f64) -> Vec<Event> {
         let mut out = Vec::new();
         for t in (start..start + ms).step_by(DT as usize) {
             let jitter = ((t % 37) as f64) / 3_700.0 - 0.005;
@@ -399,7 +399,9 @@ mod tests {
         assert!(
             ev1.iter().any(|e| matches!(
                 e,
-                Event::Rejected { reason: Reject::Jump { .. } }
+                Event::Rejected {
+                    reason: Reject::Jump { .. }
+                }
             )),
             "expected jump rejection, got: {ev1:?}"
         );
@@ -422,12 +424,15 @@ mod tests {
         assert!(
             ev.iter().any(|e| matches!(
                 e,
-                Event::Rejected { reason: Reject::Jump { .. } }
+                Event::Rejected {
+                    reason: Reject::Jump { .. }
+                }
             )),
             "the bump should have been jump-rejected first: {ev:?}"
         );
         assert!(
-            !ev.iter().any(|e| matches!(e, Event::Updated { new, .. } if new.0.abs() > 0.05)),
+            !ev.iter()
+                .any(|e| matches!(e, Event::Updated { new, .. } if new.0.abs() > 0.05)),
             "bump must not be learned as center: {ev:?}"
         );
         assert!(s.center().0.abs() <= 0.01, "center = {}", s.center().0);
@@ -443,7 +448,11 @@ mod tests {
         let mut ev = feed(&mut s, 0, 14_000, 0.54, false);
         ev.extend(feed(&mut s, 14_000, 6_000, 0.54, false));
         let new = last_update(&ev).expect("clamped update expected");
-        assert!((new.0 - 0.5).abs() < 1e-9, "must clamp to cap, got {}", new.0);
+        assert!(
+            (new.0 - 0.5).abs() < 1e-9,
+            "must clamp to cap, got {}",
+            new.0
+        );
         assert!(new.0 <= 0.5 + 1e-12);
     }
 
@@ -464,8 +473,7 @@ mod tests {
             let mut new = None;
             for t in (0..20_000u64).step_by(DT as usize) {
                 let jitter = (((t % 37) as f64) / 3_700.0 - 0.005) * 0.5;
-                if let Event::Updated { new: n, .. } =
-                    s.push(t, (dx + jitter, dy - jitter), false)
+                if let Event::Updated { new: n, .. } = s.push(t, (dx + jitter, dy - jitter), false)
                 {
                     new = Some(n);
                 }
@@ -562,6 +570,106 @@ mod tests {
     }
 
     #[test]
+    fn forcing_the_center_discards_the_rest_hold_and_old_cooldown() {
+        let mut s = AutoSampler::new(
+            AutoConfig {
+                min_interval_ms: 60_000,
+                ..Default::default()
+            },
+            RestConfig::default(),
+        );
+        let ev = feed_xy(&mut s, 0, 7_000, 0.03, 0.0);
+        assert!(last_update(&ev).is_some());
+        s.set_center((0.01, 0.0));
+        let ev = feed_xy(&mut s, 7_000, 3_000, 0.03, 0.0);
+        assert!(ev.iter().all(|event| *event == Event::Idle));
+        let ev = feed_xy(&mut s, 10_000, 4_000, 0.03, 0.0);
+        assert!(last_update(&ev).is_some());
+    }
+
+    #[test]
+    fn a_repeated_timestamp_cannot_fill_the_sampling_window() {
+        let mut s = AutoSampler::new(
+            AutoConfig {
+                window_ms: 100,
+                ..Default::default()
+            },
+            RestConfig {
+                hold_ms: 0,
+                ..Default::default()
+            },
+        );
+        let sample = (0.03, 0.0);
+        assert_eq!(s.push(0, sample, false), Event::Idle);
+        assert_eq!(s.push(10, sample, false), Event::RestDetected);
+        for _ in 0..500 {
+            s.push(10, sample, false);
+        }
+        assert_eq!(
+            s.push(110, sample, false),
+            Event::Rejected {
+                reason: Reject::TooFewSamples(2)
+            }
+        );
+        assert_eq!(s.center(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn invalid_sample_interrupts_an_open_window() {
+        let mut s = sampler();
+        feed_xy(&mut s, 0, 5_000, 0.02, 0.0);
+        assert_eq!(s.push(5_000, (f64::NAN, 0.0), false), Event::Interrupted);
+        assert_eq!(s.push(5_010, (0.02, 0.0), false), Event::Idle);
+        assert_eq!(s.center(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stale_proposals_cannot_confirm_drift_after_clock_changes_or_data_loss() {
+        let mut s = sampler();
+        // A rewind, a 3 s gap, then a bad measurement before the next window.
+        for start in [10_000, 0, 10_000, 17_010] {
+            if start == 17_010 {
+                s.push(17_000, (f64::NAN, 0.0), false);
+            }
+            let events = feed_xy(&mut s, start, 7_000, 0.30, 0.0);
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    Event::Rejected {
+                        reason: Reject::Jump { .. }
+                    }
+                )),
+                "stale confirmation at {start}ms"
+            );
+            assert_eq!(s.center(), (0.0, 0.0));
+        }
+        let events = feed_xy(&mut s, 24_010, 3_000, 0.30, 0.0);
+        assert!(last_update(&events).is_some());
+    }
+
+    #[test]
+    fn invalid_center_and_limits_cannot_poison_the_sampler() {
+        let mut s = AutoSampler::new(
+            AutoConfig {
+                cumulative_max: f64::NAN,
+                jump_max: f64::NAN,
+                ..Default::default()
+            },
+            RestConfig::default(),
+        );
+        s.set_center((f64::NAN, f64::INFINITY));
+        assert_eq!(s.center(), (0.0, 0.0));
+        let ev = feed_xy(&mut s, 0, 7_000, 0.20, -0.10);
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            Event::Rejected {
+                reason: Reject::Jump { .. }
+            }
+        )));
+        assert_eq!(s.center(), (0.0, 0.0));
+    }
+
+    #[test]
     fn interrupted_large_drift_still_confirms_persistence() {
         // A noisy hand briefly nudges the stick between windows. The first
         // window jump-rejects the large drift; the interruption must not
@@ -570,7 +678,9 @@ mod tests {
         let ev1 = feed(&mut s, 0, 7_000, 0.30, false);
         assert!(ev1.iter().any(|e| matches!(
             e,
-            Event::Rejected { reason: Reject::Jump { .. } }
+            Event::Rejected {
+                reason: Reject::Jump { .. }
+            }
         )));
         // brief motion/button interruption
         for t in (7_000..7_500u64).step_by(DT as usize) {

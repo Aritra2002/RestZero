@@ -14,6 +14,47 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Four Calibration Deck tabs: Live, Health Check, Profiles and Settings.
+  Pin a controller, check virtual output and battery status, pause and
+  inspect 60 seconds of drift history, or identify recent button taps.
+- Quick Recenter preserves learned travel. Guided calibration measures rest,
+  stick reach and trigger travel, verifies release and waits for an explicit
+  save. Calibration Lock pauses learning while correction continues.
+- Health Check measures drift, jitter, trigger travel, stick circularity and
+  supported buttons. Review suggested deadzones or copy a JSON report.
+- Up to 32 named profiles per controller, per-game switching, eight undo
+  revisions, deleted-profile recovery, advanced tuning and portable JSON
+  import/export.
+- Optional login startup, close to system tray and GitHub release checks.
+  Vibration forwarding is available on supported Linux and Windows devices.
+
+### Changed
+
+- Live numbers show the latest sample. The graphical instruments, Rescue
+  drawer, calibration steps and profile changes animate independently of
+  correction. Motion can follow the system preference. Keyboard shortcuts,
+  zoom and scrolling keep controls accessible in smaller windows.
+- Both desktop apps use an in-process engine. Standalone development tools
+  retain the loopback API. Commands now report pending, applied, saved and
+  failed changes for the selected controller and profile.
+- Linux discovers multiple compatible evdev pads and additional axis
+  layouts. Windows waits for a physical controller and a spare XInput slot
+  before creating each virtual pad. Games may see both devices.
+
+### Fixed
+
+- Improved detection of steady rest, held triggers and short travel. Brief
+  trigger dropouts can be filtered for games without adding false travel
+  measurements. Guided calibration can verify a new trigger baseline.
+- Disconnects, lost virtual outputs and incomplete input reports now release
+  held output and stop vibration. Reconnection and driver retries run in
+  the background.
+- Profile writes validate device ownership, preserve damaged files and use
+  atomic replacement. Stale replies and readings cannot carry over to a
+  different controller. Game profiles restore the manual selection on reload.
+
 ## [1.1.1] - 2026-12-29
 
 ### Fixed

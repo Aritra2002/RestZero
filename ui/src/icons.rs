@@ -20,6 +20,8 @@ pub enum Icon {
     Motion,
     MotionOff,
     ArrowUp,
+    Lock,
+    Unlock,
 }
 
 /// Paint an icon inside `rect` at its natural orientation.
@@ -28,21 +30,14 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
 }
 
 /// Paint an icon with a rotation around the centre of `rect`.
-pub fn paint_rotated(
-    p: &Painter,
-    rect: Rect,
-    icon: Icon,
-    color: Color32,
-    width: f32,
-    angle: f32,
-) {
+pub fn paint_rotated(p: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32, angle: f32) {
     let c = rect.center();
     let s = rect.width().min(rect.height()) * 0.5 * 0.86;
     let pt = |x: f32, y: f32| -> Pos2 {
         let (sn, cs) = angle.sin_cos();
         c + Vec2::new(x * cs - y * sn, x * sn + y * cs) * s
     };
-    let stroke = Stroke::new((width) as f32, color);
+    let stroke = Stroke::new(width, color);
     let line = |a: (f32, f32), b: (f32, f32)| {
         p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], stroke);
     };
@@ -65,6 +60,34 @@ pub fn paint_rotated(
     };
 
     match icon {
+        Icon::Lock | Icon::Unlock => {
+            let x = if matches!(icon, Icon::Lock) {
+                0.0
+            } else {
+                0.16
+            };
+            p.rect_stroke(
+                Rect::from_min_max(pt(-0.65, -0.05), pt(0.65, 0.87)),
+                s * 0.16,
+                stroke,
+            );
+            line((-0.41 + x, -0.06), (-0.41 + x, -0.4));
+            poly(
+                &arc(
+                    x,
+                    -0.4,
+                    0.41,
+                    std::f32::consts::PI,
+                    std::f32::consts::TAU,
+                    16,
+                ),
+                false,
+            );
+            if matches!(icon, Icon::Lock) {
+                line((0.41, -0.4), (0.41, -0.06));
+            }
+            line((0.0, 0.31), (0.0, 0.5));
+        }
         Icon::Recalibrate => {
             // Crosshair target: ring + cardinal ticks + centre dot.
             poly(&arc(0.0, 0.0, 0.56, 0.0, std::f32::consts::TAU, 32), true);
@@ -110,8 +133,10 @@ pub fn paint_rotated(
             poly(&[(-0.52, -0.22), (0.0, 0.30), (0.52, -0.22)], false);
         }
         Icon::Copy => {
-            let back = Rect::from_center_size(c + Vec2::new(0.16, -0.16) * s, Vec2::splat(s * 1.02));
-            let front = Rect::from_center_size(c + Vec2::new(-0.14, 0.14) * s, Vec2::splat(s * 1.02));
+            let back =
+                Rect::from_center_size(c + Vec2::new(0.16, -0.16) * s, Vec2::splat(s * 1.02));
+            let front =
+                Rect::from_center_size(c + Vec2::new(-0.14, 0.14) * s, Vec2::splat(s * 1.02));
             p.rect_stroke(back, s * 0.18, stroke);
             p.rect_stroke(front, s * 0.18, stroke);
         }

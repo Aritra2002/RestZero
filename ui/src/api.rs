@@ -2,15 +2,17 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-b4459c32e1272fd8
 
-//! HTTP contract between restzerod's status API and this UI.
-//!
-//! Field names here MUST match `daemon/src/status.rs` — the test below pins
-//! them against a captured payload from the real daemon.
+//! Shared snapshots in the desktop app. A bounded, asynchronous HTTP bridge
+//! keeps the standalone development dashboard and recorded samples usable.
 
-use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+pub use restzero_core::controller::Action;
+use restzero_core::status::status_path;
+pub use restzero_core::status::{
+    Answer, Command, Output, Shared, Status, StickStatus as Stick, TriggerStatus as Triggers,
+};
 
 pub const BASE: &str = "http://127.0.0.1:8477";
 
@@ -20,52 +22,8 @@ fn base() -> String {
     std::env::var("RESTZERO_API").unwrap_or_else(|_| BASE.to_owned())
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct Status {
-    pub connected: bool,
-    pub device: String,
-    pub virtual_node: String,
-    pub left: Stick,
-    pub right: Stick,
-    pub triggers: Triggers,
-    /// XInput `wButtons` bitmask (0x1000 = A …) of the displayed
-    /// controller. `None` = backend doesn't report buttons (Linux).
-    #[serde(default)]
-    pub buttons: Option<u32>,
-    /// D-pad rescue state per stick axis. `None` = backend doesn't
-    /// support rescues — the UI hides those toggles.
-    #[serde(default)]
-    pub rescue_lx: Option<bool>,
-    #[serde(default)]
-    pub rescue_ly: Option<bool>,
-    #[serde(default)]
-    pub rescue_rx: Option<bool>,
-    #[serde(default)]
-    pub rescue_ry: Option<bool>,
-    /// Engine console visible. `None` = backend has no togglable console.
-    #[serde(default)]
-    pub console: Option<bool>,
-    pub frames: u64,
-    pub uptime_sec: u64,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct Stick {
-    pub raw: [f64; 2],
-    pub out: [f64; 2],
-    pub center: [f64; 2],
-    pub deadzone: f64,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct Triggers {
-    pub raw: [f64; 2],
-    pub out: [f64; 2],
-    pub rest: [f64; 2],
-}
-
-pub fn get_status() -> Result<Status, String> {
-    let body = ureq::get(&format!("{}/api/status", base()))
+fn get_status(id: &str) -> Result<Status, String> {
+    let body = ureq::get(&format!("{}{}", base(), status_path(id)))
         .timeout(Duration::from_millis(500))
         .call()
         .map_err(|e| e.to_string())?
@@ -74,32 +32,134 @@ pub fn get_status() -> Result<Status, String> {
     serde_json::from_str(&body).map_err(|e| e.to_string())
 }
 
-/// POST `/api/{cmd}` — `cmd` is `recalibrate` or `reset`.
-pub fn post(cmd: &str) -> Result<(), String> {
-    ureq::post(&format!("{}/api/{cmd}", base()))
-        .timeout(Duration::from_millis(500))
-        .call()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn acknowledged(body: &str) -> Answer {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(reply) if reply["ok"] == true => Ok(()),
+        _ => Err("No confirmation from the engine.".into()),
+    }
 }
 
-/// Poll in a background thread; send `Err` on any failure so the UI can flip
-/// to its disconnected state and slow the retry to 1 Hz.
-pub fn spawn_poller(tx: Sender<Result<Status, String>>) {
-    std::thread::spawn(move || loop {
-        let r = get_status();
-        let healthy = r.is_ok();
-        if tx.send(r).is_err() {
-            break; // UI gone
+fn post(command: &Command) -> Answer {
+    let data = serde_json::to_vec(command).map_err(|e| e.to_string())?;
+    match ureq::post(&format!("{}/api/command", base()))
+        .timeout(Duration::from_millis(2400))
+        .set("Content-Type", "application/json")
+        .send_bytes(&data)
+    {
+        Ok(r) => acknowledged(&r.into_string().map_err(|e| e.to_string())?),
+        Err(ureq::Error::Status(_, r)) => Err(r.into_string().unwrap_or_else(|e| e.to_string())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[derive(Default)]
+struct Poll {
+    id: String,
+    latest: Option<(Instant, Result<Status, String>)>,
+}
+
+enum Source {
+    Embedded(Arc<Shared>),
+    Remote(Arc<Mutex<Poll>>),
+}
+
+pub struct Bridge(Source);
+
+impl Bridge {
+    pub fn embedded(shared: Arc<Shared>) -> Self {
+        Self(Source::Embedded(shared))
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.0, Source::Embedded(_))
+    }
+
+    pub fn http() -> Self {
+        let poll = Arc::new(Mutex::new(Poll::default()));
+        let weak = Arc::downgrade(&poll);
+        std::thread::spawn(move || {
+            while let Some(p) = weak.upgrade() {
+                let id = p.lock().unwrap().id.clone();
+                let result = get_status(&id);
+                let healthy = result.is_ok();
+                let mut slot = p.lock().unwrap();
+                if id == slot.id {
+                    slot.latest = Some((Instant::now(), result));
+                }
+                drop(slot);
+                std::thread::sleep(Duration::from_millis(if healthy { 33 } else { 1000 }));
+            }
+        });
+        Self(Source::Remote(poll))
+    }
+
+    /// Never queue unbounded telemetry while the window is minimized.
+    pub fn read(&self, id: &str) -> Option<Result<Status, String>> {
+        match &self.0 {
+            Source::Embedded(s) => Some(Ok(s.snapshot(id))),
+            Source::Remote(p) => {
+                let mut slot = p.lock().unwrap();
+                if slot.id != id {
+                    slot.id = id.into();
+                    slot.latest = None;
+                }
+                let (at, sample) = slot.latest.take()?;
+                Some(if at.elapsed() > Duration::from_millis(1500) {
+                    Err("Waiting for fresh controller data…".into())
+                } else {
+                    sample
+                })
+            }
         }
-        // 30 Hz while healthy: a tap between snapshots must never be lost.
-        std::thread::sleep(Duration::from_millis(if healthy { 33 } else { 1000 }));
-    });
+    }
+
+    pub fn submit(&self, command: Command) -> Result<mpsc::Receiver<Answer>, String> {
+        match &self.0 {
+            Source::Embedded(s) => s.submit(command),
+            Source::Remote(_) => {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(post(&command));
+                });
+                Ok(rx)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_requests_need_an_engine_reply_and_never_fall_back_to_another_pad() {
+        let shared = Shared::new();
+        let bridge = Bridge::embedded(shared.clone());
+        for id in ["one", "two"] {
+            shared.publish(Status {
+                connected: true,
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        let status = bridge.read("two").unwrap().unwrap();
+        let rx = bridge
+            .submit(Command::for_status(&status, Action::Reset))
+            .unwrap();
+        assert!(shared.take("one").is_none());
+        assert!(rx.try_recv().is_err());
+        shared.take("two").unwrap().finish(Err("read-only".into()));
+        assert_eq!(rx.recv().unwrap(), Err("read-only".into()));
+        shared.remove("two");
+        assert!(!bridge.read("two").unwrap().unwrap().connected);
+    }
+
+    #[test]
+    fn a_successful_http_status_code_alone_is_not_an_acknowledgement() {
+        assert!(acknowledged("{}").is_err());
+        assert!(acknowledged(r#"{"ok":false}"#).is_err());
+        assert!(acknowledged(r#"{"ok":true}"#).is_ok());
+    }
 
     /// Captured from `GET /api/status` on the real daemon (formatted by
     /// serde_json). Pins the wire contract between daemon and UI.

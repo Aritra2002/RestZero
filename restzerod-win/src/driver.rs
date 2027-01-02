@@ -2,17 +2,14 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-2a5c21d6e99119d7
 
-//! First-run driver install: the official signed ViGEmBus installer is
-//! embedded in this binary, so setup needs no download and no extra files.
-//!
-//! Windows requires administrator rights to install *any* kernel driver —
-//! that security rule cannot be bypassed — so first run shows exactly one
-//! UAC permission prompt (`runas` verb). The install itself runs silent
-//! (`/quiet /norestart`); from then on the driver persists across reboots
-//! and this code never runs again.
+//! The signed ViGEmBus installer is bundled for systems missing the driver.
+//! Only the first attempt to connect a virtual pad may request installation.
+//! Windows handles elevation (`runas`); the installer runs `/quiet /norestart`.
 
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Official ViGEmBus 1.22.0 x64 installer (BSD-3-Clause — see
 /// `vendor/LICENSE-ViGEmBus.txt`), embedded at build time.
@@ -28,7 +25,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Stage the bundled installer into `%TEMP%` and run it elevated + silent.
 /// `Ok(())` on exit code 0 (success) or 3010 (success, reboot advised).
-pub fn install() -> Result<(), String> {
+pub fn install(shutdown: &AtomicBool) -> Result<(), String> {
     let path = std::env::temp_dir().join("restzero-ViGEmBus-setup.exe");
     fs::write(&path, INSTALLER)
         .map_err(|e| format!("could not stage the ViGEmBus installer: {e}"))?;
@@ -39,14 +36,13 @@ pub fn install() -> Result<(), String> {
 
     unsafe {
         use winapi::shared::minwindef::{DWORD, FALSE};
+        use winapi::shared::winerror::WAIT_TIMEOUT;
         use winapi::um::errhandlingapi::GetLastError;
         use winapi::um::handleapi::CloseHandle;
         use winapi::um::processthreadsapi::GetExitCodeProcess;
-        use winapi::um::shellapi::{
-            ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS,
-        };
+        use winapi::um::shellapi::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
         use winapi::um::synchapi::WaitForSingleObject;
-        use winapi::um::winbase::INFINITE;
+        use winapi::um::winbase::WAIT_OBJECT_0;
         use winapi::um::winuser::SW_SHOWNORMAL;
 
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -57,6 +53,10 @@ pub fn install() -> Result<(), String> {
         info.lpParameters = params.as_ptr();
         info.nShow = SW_SHOWNORMAL;
 
+        if shutdown.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&path);
+            return Err("RestZero is shutting down".into());
+        }
         if ShellExecuteExW(&mut info) == FALSE {
             let err = GetLastError();
             let _ = fs::remove_file(&path);
@@ -74,14 +74,24 @@ pub fn install() -> Result<(), String> {
             return Err("the ViGEmBus installer did not start".into());
         }
 
-        let _ = WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code: DWORD = 0;
-        GetExitCodeProcess(info.hProcess, &mut code);
+        let result = crate::wait_for_installer(shutdown, Duration::from_secs(180), |ms| {
+            let mut code: DWORD = 0;
+            match WaitForSingleObject(info.hProcess, ms) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 if GetExitCodeProcess(info.hProcess, &mut code) != FALSE => {
+                    Ok(Some(code))
+                }
+                _ => Err(format!(
+                    "Cannot read ViGEmBus installer status (Windows error {})",
+                    GetLastError()
+                )),
+            }
+        });
         CloseHandle(info.hProcess);
         let _ = fs::remove_file(&path);
 
-        match code {
-            0 | 3010 => Ok(()),           // 3010 = success, reboot suggested
+        match result? {
+            0 | 3010 => Ok(()), // 3010 = success, reboot suggested
             1602 | 1603 => Err("the ViGEmBus installer was cancelled or failed".into()),
             other => Err(format!("the ViGEmBus installer exited with code {other}")),
         }

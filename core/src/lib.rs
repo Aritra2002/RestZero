@@ -19,6 +19,7 @@
 
 pub mod autosample;
 pub mod calibrator;
+pub mod controller;
 pub mod deadzone;
 pub mod profile;
 pub mod provenance;
@@ -57,7 +58,10 @@ impl AxisRange {
 
     /// Raw device value -> normalized `[-1, 1]`.
     pub fn to_norm(&self, raw: f64) -> f64 {
-        (raw - self.mid()) / self.half()
+        if self.half() <= 0.0 || !raw.is_finite() {
+            return 0.0;
+        }
+        ((raw - self.mid()) / self.half()).clamp(-1.0, 1.0)
     }
 
     /// Normalized `[-1, 1]` -> raw device value (clamped to the range).
@@ -74,7 +78,11 @@ impl AxisRange {
         if span <= 0.0 {
             return 0.0;
         }
-        ((raw - self.min) / span).clamp(0.0, 1.0)
+        if raw.is_finite() {
+            ((raw - self.min) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -84,8 +92,7 @@ pub const DEFAULT_RANGE: AxisRange = AxisRange {
     max: 32767.0,
 };
 
-/// Median of a vector (sorts in place via a copy). Even-length vectors use
-/// the lower-middle element, which is fine for our noise rejection purpose.
+/// Median of a vector. Even-length vectors use the upper-middle element.
 pub(crate) fn median(mut vals: Vec<f64>) -> f64 {
     if vals.is_empty() {
         return 0.0;

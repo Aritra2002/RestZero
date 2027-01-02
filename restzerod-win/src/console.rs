@@ -21,18 +21,19 @@ use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
 use winapi::um::handleapi::INVALID_HANDLE_VALUE;
 use winapi::um::processenv::SetStdHandle;
 use winapi::um::winbase::{STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-use winapi::um::winnt::{
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE,
-};
 use winapi::um::wincon::{
     AttachConsole, GetConsoleProcessList, GetConsoleWindow, ATTACH_PARENT_PROCESS,
 };
+use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE};
 use winapi::um::winuser::{IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_SHOW};
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Point Rust's standard streams at the current console buffers. Needed

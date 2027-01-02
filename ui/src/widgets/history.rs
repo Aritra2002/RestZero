@@ -2,20 +2,26 @@
 // Copyright (C) 2026 Aritra Naskar <https://github.com/aritra2002>
 // dFX:AN-07e95bb7ead47cea
 
-//! Drift history panel: two lanes (X/Y), auto-scaled around zero with
-//! hysteresis, corrected solid traces vs raw dashed traces, recenter
-//! markers and live playhead dots.
+//! Sixty seconds of drift, in two lanes. Color distinguishes raw and
+//! output; a solid or dashed stroke identifies the stick in both lanes.
 
 use std::collections::VecDeque;
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
 use crate::theme::*;
-use crate::widgets::{chip, panel};
+use crate::widgets::{button, chip, inset, panel, ButtonStyle};
 
-/// The graph stores `HISTORY` samples at the 30 Hz poll rate (60 seconds).
+/// Capacity hint for a 30 Hz caller. Only timestamps determine position.
 pub const HISTORY: usize = 60 * 30;
+const WINDOW_SECONDS: f64 = 60.0;
+// Allow scheduling jitter, but never draw or inspect through an outage.
+const MAX_GAP: f64 = 0.25;
 const SCALE_STEPS: [f32; 3] = [0.25, 0.50, 1.00];
+
+/// Each axis has four channels: L out, R out, L raw, R raw. X precedes Y.
+type Sample = (f64, [f64; 8]);
+const SIGNALS: [(usize, &str, Color32); 2] = [(2, "RAW", SKY), (0, "OUT", GREEN)];
 
 #[derive(Debug, Clone, Copy)]
 pub struct GraphScale {
@@ -73,41 +79,42 @@ impl GraphScale {
             }
         }
         self.target = t;
-        if reduced {
-            self.shown = t;
-        } else {
-            self.shown = crate::motion::transition(self.shown, t, dt, 0.28, false);
-        }
+        // Keep a new peak on screen while easing the remaining headroom.
+        self.shown = crate::motion::transition(self.shown, t, dt, 0.28, reduced).max(peak.min(1.0));
     }
 
     pub fn label(&self) -> String {
-        format!("±{:.2}", self.target)
+        format!("±{:.2}", self.shown)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct RecenterMarker {
-    /// Absolute history sample index when the center changed.
-    pub abs_index: u64,
     /// 0 = left stick, 1 = right stick.
     pub stick: usize,
     /// UI clock (seconds) when the event happened.
     pub at_time: f64,
 }
 
+struct Snapshot {
+    end: f64,
+    samples: VecDeque<Sample>,
+    markers: Vec<RecenterMarker>,
+}
+
+#[derive(Default)]
 pub struct HistoryPanel {
     pub scale: GraphScale,
+    paused: Option<Snapshot>,
 }
 
 impl HistoryPanel {
     pub fn new() -> Self {
-        Self {
-            scale: GraphScale::default(),
-        }
+        Self::default()
     }
 
     pub fn reset(&mut self) {
-        self.scale = GraphScale::default();
+        *self = Self::new();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -115,8 +122,7 @@ impl HistoryPanel {
         &mut self,
         ui: &mut Ui,
         rect: Rect,
-        history: &VecDeque<[f64; 8]>,
-        total_samples: u64,
+        history: &VecDeque<(f64, [f64; 8])>,
         show_l: &mut bool,
         show_r: &mut bool,
         markers: &[RecenterMarker],
@@ -127,349 +133,593 @@ impl HistoryPanel {
         let p = ui.painter().clone();
         panel(&p, rect);
         let inner = rect.shrink2(Vec2::new(18.0, 15.0));
+        let title_y = inner.top() + 9.0;
         p.text(
-            Pos2::new(inner.left(), inner.top()),
-            Align2::LEFT_TOP,
+            Pos2::new(inner.left(), title_y),
+            Align2::LEFT_CENTER,
             "DRIFT HISTORY",
-            mono_medium(10.0),
-            TEXT_FAINT,
+            mono_medium(11.0),
+            TEXT_DIM,
         );
+        let pause = Rect::from_center_size(
+            Pos2::new(inner.right() - 38.0, title_y),
+            Vec2::new(76.0, 26.0),
+        );
+        let action = if self.paused.is_some() {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        let pause_clicked = button(
+            ui,
+            pause,
+            "history-pause",
+            action,
+            None,
+            ButtonStyle::Ghost,
+            true,
+            reduced,
+        )
+        .clicked();
+        if pause_clicked {
+            // Only pause takes a copy. The controller's rolling buffer keeps
+            // collecting reports and can be replaced or pruned independently.
+            self.paused = self.paused.is_none().then(|| Snapshot {
+                end: now,
+                samples: history.clone(),
+                markers: markers.to_vec(),
+            });
+        }
 
-        // Header controls, right-to-left: R chip, L chip, scale badge.
-        let chip_w = 38.0;
-        let chip_h = 22.0;
-        let y = inner.top() - 3.0;
-        let r_rect = Rect::from_min_size(Pos2::new(inner.right() - chip_w, y), Vec2::new(chip_w, chip_h));
-        let l_rect = Rect::from_min_size(
-            Pos2::new(r_rect.left() - 6.0 - chip_w, y),
-            Vec2::new(chip_w, chip_h),
+        let previous = [*show_l, *show_r];
+        legend(ui, inner, show_l, show_r, reduced);
+        let visible = [*show_l, *show_r];
+        let paused = self.paused.is_some();
+        let (end, history, markers) = match &self.paused {
+            Some(s) => (s.end, &s.samples, s.markers.as_slice()),
+            None => (now, history, markers),
+        };
+        let samples: Vec<_> = history
+            .iter()
+            .filter(|(t, _)| (0.0..=WINDOW_SECONDS).contains(&(end - t)))
+            .collect();
+        // The report received on the click frame belongs to the snapshot too.
+        // Once paused, rescale only in response to a visibility change.
+        if !paused || pause_clicked || visible != previous {
+            let mut peak = 0.0_f32;
+            for (_, channels) in &samples {
+                for (i, v) in channels.iter().enumerate() {
+                    if visible[i % 2] {
+                        peak = peak.max(v.abs() as f32);
+                    }
+                }
+            }
+            self.scale
+                .update(dt, peak, reduced || (paused && visible != previous));
+        }
+        let scale_rect = Rect::from_center_size(
+            Pos2::new(pause.left() - 40.0, title_y),
+            Vec2::new(60.0, 24.0),
         );
-        let scale_txt = self.scale.label();
-        let scale_font = mono_medium(9.5);
-        let scale_w = p
-            .layout_no_wrap(scale_txt.clone(), scale_font.clone(), TEXT_FAINT)
-            .size()
-            .x
-            + 18.0;
-        let scale_rect = Rect::from_min_size(
-            Pos2::new(l_rect.left() - 10.0 - scale_w, y),
-            Vec2::new(scale_w, chip_h),
-        );
-        p.rect_filled(scale_rect, 8.0, WELL);
-        p.rect_stroke(scale_rect, 8.0, Stroke::new(1.0_f32, STROKE));
+        p.rect(scale_rect, 8.0, WELL, Stroke::new(1.0_f32, STROKE));
         p.text(
             scale_rect.center(),
             Align2::CENTER_CENTER,
-            scale_txt,
-            scale_font,
+            self.scale.label(),
+            mono_medium(11.5),
             TEXT_DIM,
         );
 
-        if chip(
-            ui,
-            l_rect,
-            "graph-l",
-            "L",
-            *show_l,
-            Some(SKY),
-            reduced,
-        )
-        .on_hover_text("Toggle left stick trace")
-        .clicked()
-        {
-            *show_l = !*show_l;
-        }
-        if chip(
-            ui,
-            r_rect,
-            "graph-r",
-            "R",
-            *show_r,
-            Some(GREEN),
-            reduced,
-        )
-        .on_hover_text("Toggle right stick trace")
-        .clicked()
-        {
-            *show_r = !*show_r;
-        }
-
-        let graph = Rect::from_min_max(
-            Pos2::new(inner.left(), inner.top() + 26.0),
-            Pos2::new(inner.right(), inner.bottom()),
-        );
-        inset_graph(&p, graph);
-        let stage = graph.shrink2(Vec2::new(10.0, 8.0));
-        let plot_bottom = stage.bottom() - 14.0;
-
-        // Peak across every visible series drives the auto-scale.
-        let mut peak = 0.0f32;
-        for s in history.iter() {
-            if *show_l {
-                for idx in [0usize, 2, 4, 6] {
-                    peak = peak.max(s[idx].abs() as f32);
-                }
-            }
-            if *show_r {
-                for idx in [1usize, 3, 5, 7] {
-                    peak = peak.max(s[idx].abs() as f32);
-                }
-            }
-        }
-        self.scale.update(dt, peak, reduced);
-
-        let lane_gap = 8.0;
-        let lane_h = ((plot_bottom - stage.top() - lane_gap) * 0.5).max(24.0);
-        let label_w = 36.0;
-        let plot_x0 = stage.left() + label_w;
-        let plot_w = (stage.right() - plot_x0).max(20.0);
-        let lanes = [
-            Rect::from_min_size(
-                Pos2::new(stage.left(), stage.top()),
-                Vec2::new(stage.width(), lane_h),
+        let well = Rect::from_min_max(inner.min + Vec2::new(0.0, 62.0), inner.max);
+        inset(&p, well);
+        let plot = Plot {
+            rect: Rect::from_min_max(
+                well.min + Vec2::new(55.0, 9.0),
+                well.max - Vec2::new(10.0, 28.0),
             ),
-            Rect::from_min_size(
-                Pos2::new(stage.left(), stage.top() + lane_h + lane_gap),
-                Vec2::new(stage.width(), lane_h),
-            ),
-        ];
-        let plot = Rect::from_min_max(
-            Pos2::new(plot_x0, stage.top()),
-            Pos2::new(plot_x0 + plot_w, stage.top() + lane_h * 2.0 + lane_gap),
-        );
-
-        // Grid + lane labels.
-        for (li, lane) in lanes.iter().enumerate() {
-            let mid = lane.center().y;
-            let half = (lane.height() * 0.5 - 3.0).max(4.0);
-            let y_at = |frac: f32| mid - frac * half;
-            // horizontal grid: ±0.5 and zero
-            for (frac, col, dash) in [
-                (-0.5f32, Color32::from_rgb(0x17, 0x1F, 0x29), true),
-                (0.5, Color32::from_rgb(0x17, 0x1F, 0x29), true),
-                (0.0, Color32::from_rgb(0x2A, 0x36, 0x45), false),
-            ] {
-                let yline = y_at(frac);
-                let seg = [Pos2::new(plot.left(), yline), Pos2::new(plot.right(), yline)];
-                if dash {
-                    p.extend(Shape::dashed_line(
-                        &seg,
-                        (1.0, col),
-                        3.0,
-                        5.0,
-                    ));
-                } else {
-                    p.line_segment(seg, Stroke::new(1.0_f32, col));
-                }
-            }
-            // vertical time grid
-            for k in 1..4 {
-                let x = plot.left() + plot.width() * k as f32 / 4.0;
-                p.extend(Shape::dashed_line(
-                    &[
-                        Pos2::new(x, lane.top() + 2.0),
-                        Pos2::new(x, lane.bottom() - 2.0),
-                    ],
-                    (1.0, Color32::from_rgb(0x13, 0x19, 0x21)),
-                    2.0,
-                    6.0,
-                ));
-            }
-            // lane label
+            end,
+            scale: self.scale.shown,
+            visible,
+        };
+        plot.grid(&p, paused);
+        if !visible.contains(&true) || samples.is_empty() {
+            let message = if !visible.contains(&true) {
+                "Select Left or Right to show a trace"
+            } else if paused {
+                "No samples in this snapshot"
+            } else {
+                "Waiting for live controller data"
+            };
             p.text(
-                Pos2::new(lane.left() + label_w * 0.5, mid - 6.0),
+                plot.rect.center(),
                 Align2::CENTER_CENTER,
-                if li == 0 { "X" } else { "Y" },
-                mono_bold(11.0),
+                message,
+                font(12.0),
                 TEXT_DIM,
-            );
-            p.text(
-                Pos2::new(lane.left() + label_w * 0.5, mid + 8.0),
-                Align2::CENTER_CENTER,
-                if li == 0 { "L/R" } else { "U/D" },
-                mono(8.0),
-                TEXT_FAINT,
-            );
-        }
-
-        // Time labels along the bottom of the inset well.
-        p.text(
-            Pos2::new(plot.left(), stage.bottom()),
-            Align2::LEFT_BOTTOM,
-            "60s",
-            mono(8.5),
-            TEXT_FAINT,
-        );
-        p.text(
-            Pos2::new(plot.right(), stage.bottom()),
-            Align2::RIGHT_BOTTOM,
-            "now",
-            mono(8.5),
-            TEXT_FAINT,
-        );
-
-        if history.is_empty() {
-            p.text(
-                Pos2::new(plot.center().x, plot.center().y),
-                Align2::CENTER_CENTER,
-                "Waiting for live controller data",
-                font(11.5),
-                TEXT_FAINT,
             );
             return;
         }
+        plot.markers(&p, markers, reduced);
+        plot.traces(&p, &samples);
+        plot.inspect(ui, &samples, paused);
+    }
+}
 
-        let len = history.len() as u64;
-        let base = total_samples.saturating_sub(len);
-        let latest = total_samples.saturating_sub(1);
-        // The live playhead is always anchored to the right edge; older
-        // samples slide left across the 60 s window.
-        let x_at = |abs_idx: u64| -> f32 {
-            let rel = latest.saturating_sub(abs_idx);
-            (plot.right() - plot.width() * (rel as f32 / (HISTORY - 1) as f32))
-                .max(plot.left())
-        };
-        let scale = self.scale.shown.max(0.25);
+fn legend(ui: &mut Ui, inner: Rect, show_l: &mut bool, show_r: &mut bool, reduced: bool) {
+    let p = ui.painter().clone();
+    let y = inner.top() + 41.0;
+    for (i, (base, label, color)) in SIGNALS.into_iter().enumerate() {
+        let at = Pos2::new(inner.left() + 5.0 + i as f32 * 62.0, y);
+        signal_dot(&p, at, base);
+        p.text(
+            at + Vec2::new(11.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            mono_medium(11.5),
+            color,
+        );
+    }
+    for (stick, (label, active)) in [("Left", show_l), ("Right", show_r)]
+        .into_iter()
+        .enumerate()
+    {
+        let x = inner.right() - 27.0 - (1 - stick) as f32 * 99.0;
+        let r = Rect::from_center_size(Pos2::new(x, y), Vec2::new(54.0, 24.0));
+        if chip(ui, r, label, label, *active, None, reduced)
+            .on_hover_text(format!("Toggle {label} stick traces"))
+            .clicked()
+        {
+            *active = !*active;
+        }
+        let swatch = [Pos2::new(r.left() - 34.0, y), Pos2::new(r.left() - 8.0, y)];
+        let color = if *active { TEXT } else { TEXT_FAINT };
+        stick_line(&p, swatch, stick, Stroke::new(1.8_f32, color));
+    }
+}
 
-        // Recenter event markers fade over ~3 s.
-        for m in markers {
-            let age = (now - m.at_time) as f32;
-            if !(0.0..3.0).contains(&age) {
-                continue;
-            }
-            if m.abs_index < base {
-                continue;
-            }
-            let fade = 1.0 - age / 3.0;
-            if fade <= 0.0 {
-                continue;
-            }
-            let x = x_at(m.abs_index).clamp(plot.left(), plot.right());
-            let color = if m.stick == 0 { SKY } else { GREEN };
-            p.line_segment(
-                [
-                    Pos2::new(x, lanes[0].top() + 4.0),
-                    Pos2::new(x, lanes[1].bottom() - 4.0),
-                ],
-                Stroke::new(1.2_f32, alpha(color, 0.35 * fade)),
+fn signal_dot(p: &egui::Painter, at: Pos2, base: usize) {
+    if base == 0 {
+        p.circle_filled(at, 2.6, GREEN);
+    } else {
+        p.circle_stroke(at, 4.1, Stroke::new(1.4_f32, SKY));
+    }
+}
+
+fn stick_line(p: &egui::Painter, line: [Pos2; 2], stick: usize, stroke: Stroke) {
+    if stick == 0 {
+        p.line_segment(line, stroke);
+    } else {
+        p.extend(Shape::dashed_line(&line, stroke, 6.0, 4.0));
+    }
+}
+
+/// The grid, traces, calibration events and pointer use a single time base.
+struct Plot {
+    rect: Rect,
+    end: f64,
+    scale: f32,
+    visible: [bool; 2],
+}
+
+impl Plot {
+    fn x(&self, time: f64) -> f32 {
+        self.rect.right() - self.rect.width() * ((self.end - time) / WINDOW_SECONDS) as f32
+    }
+
+    fn y(&self, axis: usize, value: f32) -> f32 {
+        let height = self.rect.height() * 0.5;
+        let zero = self.rect.top() + (axis as f32 + 0.5) * height;
+        zero - (value / self.scale).clamp(-1.0, 1.0) * (height * 0.5 - 9.0)
+    }
+
+    fn grid(&self, p: &egui::Painter, paused: bool) {
+        let end_label = if paused { "paused" } else { "now" };
+        for (age, text, align) in [
+            (60.0, "−60s", Align2::LEFT_CENTER),
+            (45.0, "−45s", Align2::CENTER_CENTER),
+            (30.0, "−30s", Align2::CENTER_CENTER),
+            (15.0, "−15s", Align2::CENTER_CENTER),
+            (0.0, end_label, Align2::RIGHT_CENTER),
+        ] {
+            let x = self.x(self.end - age);
+            p.text(
+                Pos2::new(x, self.rect.bottom() + 12.0),
+                align,
+                text,
+                mono(11.0),
+                TEXT_DIM,
             );
-            // small diamond at the top of the graph
-            let top = Pos2::new(x, lanes[0].top() + 5.0);
-            let d = 3.2;
+            for axis in 0..2 {
+                let top = self.y(axis, self.scale);
+                let bottom = self.y(axis, -self.scale);
+                p.line_segment(
+                    [Pos2::new(x, top), Pos2::new(x, bottom)],
+                    Stroke::new(1.0_f32, STROKE),
+                );
+            }
+        }
+        let left = self.rect.left();
+        for (axis, name) in ["X", "Y"].into_iter().enumerate() {
+            p.text(
+                Pos2::new(left - 44.0, self.y(axis, 0.0)),
+                Align2::LEFT_CENTER,
+                name,
+                mono_bold(13.0),
+                TEXT,
+            );
+            for value in [self.scale, 0.0, -self.scale] {
+                let y = self.y(axis, value);
+                let (label, color) = if value == 0.0 {
+                    ("0".to_owned(), mix(STROKE_STRONG, TEXT_DIM, 0.42))
+                } else {
+                    (format!("{value:+.2}"), STROKE)
+                };
+                p.line_segment(
+                    [Pos2::new(left, y), Pos2::new(self.rect.right(), y)],
+                    Stroke::new(1.0_f32, color),
+                );
+                p.text(
+                    Pos2::new(left - 8.0, y),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    mono(11.0),
+                    TEXT_DIM,
+                );
+            }
+        }
+    }
+
+    fn markers(&self, p: &egui::Painter, markers: &[RecenterMarker], reduced: bool) {
+        for marker in markers {
+            let age = self.end - marker.at_time;
+            if !(0.0..=WINDOW_SECONDS).contains(&age)
+                || self.visible.get(marker.stick) != Some(&true)
+            {
+                continue;
+            }
+            let x = self.x(marker.at_time);
+            let top = Pos2::new(x, self.rect.top() + 4.0);
+            let bottom = Pos2::new(x, self.rect.bottom() - 4.0);
+            let glow = if reduced {
+                0.0
+            } else {
+                crate::motion::fade(age as f32, 3.0).unwrap_or(0.0)
+            };
+            stick_line(
+                p,
+                [top, bottom],
+                marker.stick,
+                Stroke::new(1.2_f32, alpha(AMBER, 0.25 + 0.25 * glow)),
+            );
+            let at = if marker.stick == 0 { top } else { bottom };
+            let x = Vec2::X * 3.2;
+            let y = Vec2::Y * 3.2;
             p.add(Shape::convex_polygon(
-                vec![
-                    top + Vec2::new(0.0, -d),
-                    top + Vec2::new(d, 0.0),
-                    top + Vec2::new(0.0, d),
-                    top + Vec2::new(-d, 0.0),
-                ],
-                alpha(color, 0.85 * fade),
+                vec![at - y, at + x, at + y, at - x],
+                alpha(AMBER, 0.75 + 0.25 * glow),
                 Stroke::NONE,
             ));
         }
+    }
 
-        if !*show_l && !*show_r {
-            p.text(
-                Pos2::new(plot.center().x, plot.center().y),
-                Align2::CENTER_CENTER,
-                "Left and right traces hidden",
-                font(11.0),
-                TEXT_FAINT,
-            );
-            return;
-        }
-
-        // Traces. Order: raw dashed (muted), then corrected solid.
-        for (li, lane) in lanes.iter().enumerate() {
-            let mid = lane.center().y;
-            let half = (lane.height() * 0.5 - 3.0).max(4.0);
-            let y_at = |v: f64| -> f32 {
-                let norm = (v as f32 / scale).clamp(-1.06, 1.06);
-                mid - norm * half
-            };
-            for pass in 0..2u32 {
-                for series in 0..2usize {
-                    let visible = if series == 0 { *show_l } else { *show_r };
-                    if !visible {
-                        continue;
-                    }
-                    let color = if series == 0 { SKY } else { GREEN };
-                    let idx = if li == 0 {
-                        if pass == 0 {
-                            2 + series
-                        } else {
-                            series
-                        }
-                    } else if pass == 0 {
-                        6 + series
-                    } else {
-                        4 + series
-                    };
-                    let len = history.len();
-                    let pts: Vec<Pos2> = history
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| {
-                            let age = (len - 1 - i) as f32;
-                            Pos2::new(
-                                plot.right() - plot.width() * (age / (HISTORY - 1) as f32),
-                                y_at(s[idx]),
-                            )
-                        })
-                        .collect();
-                    if pts.len() < 2 {
-                        // Single sample still gets its playhead dot below.
-                        continue;
-                    }
-                    if pass == 0 {
-                        p.extend(Shape::dashed_line(
-                            &pts,
-                            (1.2, alpha(color, 0.45)),
-                            5.0,
-                            4.0,
-                        ));
-                    } else {
-                        p.add(Shape::line(pts.clone(), Stroke::new(1.9_f32, color)));
-                        let last = *pts.last().unwrap();
-                        p.circle_filled(last, 9.0, alpha(color, 0.10));
-                        p.circle_filled(last, 5.5, alpha(color, 0.20));
-                        p.circle_filled(last, 3.0, color);
-                    }
-                }
+    fn trace_points(&self, run: &[&Sample], axis: usize, channel: usize) -> Vec<Pos2> {
+        // egui splits dashes at every vertex. Keep both ends of a flat
+        // stretch, with every change (even a one-report spike) intact.
+        let mut points: Vec<Pos2> = Vec::new();
+        for (time, values) in run {
+            let point = Pos2::new(self.x(*time), self.y(axis, values[channel] as f32));
+            match points.as_mut_slice() {
+                [.., a, b] if a.y == b.y && b.y == point.y => *b = point,
+                _ => points.push(point),
             }
-            // For a one-sample history, draw the solid playhead dot so it
-            // is visibly alive as soon as the first frame arrives.
-            if history.len() == 1 {
-                for series in 0..2usize {
-                    let visible = if series == 0 { *show_l } else { *show_r };
-                    if !visible {
-                        continue;
+        }
+        points
+    }
+
+    fn traces(&self, p: &egui::Painter, samples: &[&Sample]) {
+        for run in samples.chunk_by(|a, b| (0.0..=MAX_GAP).contains(&(b.0 - a.0))) {
+            let show_tip = run.len() == 1 || run.last() == samples.last();
+            for axis in 0..2 {
+                for (base, _, color) in SIGNALS {
+                    for (stick, visible) in self.visible.into_iter().enumerate() {
+                        if !visible {
+                            continue;
+                        }
+                        let channel = axis * 4 + base + stick;
+                        let points = self.trace_points(run, axis, channel);
+                        let last = points[points.len() - 1];
+                        if points.len() > 1 {
+                            // A wider raw trace remains legible behind matching output.
+                            let width = if base == 0 { 1.5_f32 } else { 2.4_f32 };
+                            let stroke = Stroke::new(width, color);
+                            if stick == 0 {
+                                p.add(Shape::line(points, stroke));
+                            } else {
+                                p.extend(Shape::dashed_line(&points, stroke, 6.0, 4.0));
+                            }
+                        }
+                        if show_tip {
+                            signal_dot(p, last, base);
+                        }
                     }
-                    let color = if series == 0 { SKY } else { GREEN };
-                    let idx = if li == 0 { series } else { 4 + series };
-                    let v = history[0][idx];
-                    let x = plot.right();
-                    let y = y_at(v);
-                    p.circle_filled(Pos2::new(x, y), 5.0, alpha(color, 0.20));
-                    p.circle_filled(Pos2::new(x, y), 2.6, color);
                 }
             }
         }
     }
-}
 
-fn inset_graph(p: &egui::Painter, rect: Rect) {
-    p.rect_filled(rect, RADIUS_INSET, WELL);
-    p.rect_stroke(
-        rect,
-        RADIUS_INSET,
-        Stroke::new(1.0_f32, Color32::from_rgb(0x1A, 0x22, 0x2C)),
-    );
+    fn inspect(&self, ui: &Ui, samples: &[&Sample], paused: bool) {
+        let id = ui.make_persistent_id("history-inspect");
+        let response = ui
+            .interact(self.rect, id, egui::Sense::hover())
+            .on_hover_cursor(egui::CursorIcon::Crosshair);
+        let Some(mouse) = response.hover_pos() else {
+            return;
+        };
+        let fraction = (self.rect.right() - mouse.x) / self.rect.width();
+        let cursor = self.end - f64::from(fraction) * WINDOW_SECONDS;
+        let distance = |t: f64| (cursor - t).abs();
+        let nearest = samples
+            .iter()
+            .copied()
+            .rev()
+            .min_by(|a, b| distance(a.0).total_cmp(&distance(b.0)))
+            .filter(|s| distance(s.0) <= MAX_GAP * 0.5);
+        let time = nearest.map_or(cursor, |s| s.0);
+        let x = self.x(time);
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, self.rect.top()),
+                Pos2::new(x, self.rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, TEXT_DIM),
+        );
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), id, |ui| {
+            let suffix = if paused { "before pause" } else { "ago" };
+            ui.label(
+                egui::RichText::new(format!("{:.2} s {suffix}", self.end - time))
+                    .font(mono_medium(11.5)),
+            );
+            let Some((_, v)) = nearest else {
+                ui.label("No sample");
+                return;
+            };
+            for (stick, side) in ["L", "R"].into_iter().enumerate() {
+                if !self.visible[stick] {
+                    continue;
+                }
+                for (base, label, color) in SIGNALS {
+                    let i = base + stick;
+                    let text = format!("{side} {label}  X {:+.3}  Y {:+.3}", v[i], v[i + 4]);
+                    ui.label(egui::RichText::new(text).font(mono(11.5)).color(color));
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Graph {
+        ctx: egui::Context,
+        panel: HistoryPanel,
+        samples: VecDeque<(f64, [f64; 8])>,
+        markers: Vec<RecenterMarker>,
+        left: bool,
+        right: bool,
+        now: f64,
+    }
+
+    impl Graph {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            Self {
+                ctx,
+                panel: HistoryPanel::new(),
+                samples: VecDeque::new(),
+                markers: Vec::new(),
+                left: true,
+                right: false,
+                now: 100.0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(382.0, 280.0));
+                    self.panel.draw(
+                        ui,
+                        rect,
+                        &self.samples,
+                        &mut self.left,
+                        &mut self.right,
+                        &self.markers,
+                        self.now,
+                        0.016,
+                        true,
+                    );
+                });
+            })
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = text_pos(&self.frame(vec![]), label);
+            self.pointer(pos, true);
+            self.pointer(pos, false);
+        }
+
+        fn pointer(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    fn text_pos(frame: &egui::FullOutput, label: &str) -> Pos2 {
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    #[test]
+    fn time_gaps_break_traces_and_keep_their_real_width() {
+        let mut graph = Graph::new();
+        graph.samples = [55.0, 55.1, 85.0, 85.1].map(|t| (t, [0.12; 8])).into();
+        let frame = graph.frame(vec![]);
+        let traces: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(p) if !p.closed => Some(&p.points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(traces.len(), 8, "two runs of raw and output for each axis");
+        let x1 = text_pos(&frame, "−45s").x;
+        let x2 = text_pos(&frame, "−15s").x;
+        assert!(x2 - x1 > 100.0);
+        for run in traces {
+            assert_eq!(run.len(), 2);
+            assert!((run[0].x - x1).abs() < 1.0 || (run[0].x - x2).abs() < 1.0);
+            assert!((run[1].x - run[0].x).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn a_minute_of_flat_reports_keeps_single_sample_peaks_without_redundant_dashes() {
+        let mut graph = Graph::new();
+        graph.right = true;
+        graph.samples = (0..HISTORY)
+            .map(|i| (graph.now - (HISTORY - i) as f64 / 30.0, [0.0; 8]))
+            .collect();
+        graph.samples[HISTORY / 2].1[0] = 0.4;
+        let frame = graph.frame(vec![]);
+        let peak = text_pos(&frame, "−30s").x;
+        let mut segments = 0;
+        let mut saw_peak = false;
+        for s in &frame.shapes {
+            match &s.shape {
+                Shape::LineSegment { .. } => segments += 1,
+                Shape::Path(path) if !path.closed => {
+                    saw_peak |= path
+                        .points
+                        .iter()
+                        .any(|p| (p.x - peak).abs() < 1.0 && p.y < path.points[0].y - 10.0);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_peak);
+        // Four dashed channels across a plot 281 points wide, plus the grid.
+        assert!(segments < 200, "emitted {segments} line segments");
+    }
+
+    #[test]
+    fn expired_data_and_hidden_stick_do_not_affect_scale_or_markers() {
+        let mut graph = Graph::new();
+        graph.samples.push_back((39.99, [1.0; 8]));
+        graph
+            .samples
+            .push_back((99.97, [0.12, 1.0, 0.0, 1.0, 0.0, 1.0, 0.32, 1.0]));
+        let frame = graph.frame(vec![]);
+        assert_eq!(graph.panel.scale.shown, 0.5);
+        text_pos(&frame, "±0.50");
+        graph.markers.push(RecenterMarker {
+            stick: 1,
+            at_time: 99.97,
+        });
+        let hidden = graph.frame(vec![]);
+        assert!(frame.shapes == hidden.shapes, "hidden stick left a marker");
+        graph.click("Right");
+        assert!(graph.right);
+        let shown = graph.frame(vec![]);
+        assert_eq!(graph.panel.scale.shown, 1.0);
+        graph.markers.clear();
+        assert!(shown.shapes != graph.frame(vec![]).shapes);
+    }
+
+    #[test]
+    fn pause_freezes_samples_markers_and_clock_until_resume_or_reset() {
+        let mut graph = Graph::new();
+        graph.samples.push_back((99.5, [0.85; 8]));
+        graph.markers.push(RecenterMarker {
+            stick: 0,
+            at_time: 99.5,
+        });
+        graph.click("Pause");
+        let frozen = graph.frame(vec![]);
+        text_pos(&frozen, "Resume");
+        graph.samples = [(195.0, [0.0; 8])].into();
+        graph.markers.clear();
+        graph.now = 195.0;
+        assert!(frozen.shapes == graph.frame(vec![]).shapes);
+        graph.click("Resume");
+        text_pos(&graph.frame(vec![]), "±0.25");
+        graph.click("Pause");
+        graph.panel.reset();
+        text_pos(&graph.frame(vec![]), "Pause");
+    }
+
+    #[test]
+    fn pause_scales_for_a_new_peak_on_the_click_frame() {
+        let mut graph = Graph::new();
+        let pos = text_pos(&graph.frame(vec![]), "Pause");
+        graph.pointer(pos, true);
+        graph.samples.push_back((graph.now, [0.9; 8]));
+        graph.pointer(pos, false);
+        let paused = graph.frame(vec![]);
+        text_pos(&paused, "Resume");
+        text_pos(&paused, "±1.00");
+    }
+
+    #[test]
+    fn hover_reports_the_sample_time_and_xy_channels_or_a_gap() {
+        let mut graph = Graph::new();
+        graph
+            .samples
+            .push_back((70.0, [0.01, 0.02, 0.03, 0.04, -0.05, -0.06, -0.07, -0.08]));
+        let graph_frame = graph.frame(vec![]);
+        let mut hover = |tick| {
+            let pos = Pos2::new(text_pos(&graph_frame, tick).x, 120.0);
+            graph.frame(vec![egui::Event::PointerMoved(pos)]);
+            graph
+                .frame(vec![])
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let values = hover("−30s");
+        assert!(values.contains("30.00 s ago"), "{values}");
+        assert!(values.contains("L RAW  X +0.030  Y -0.070"));
+        assert!(values.contains("L OUT  X +0.010  Y -0.050"));
+        assert!(!values.contains("R OUT"));
+        let gap = hover("−15s");
+        assert!(gap.contains("No sample"));
+        assert!(!gap.contains("L OUT"));
+    }
 
     #[test]
     fn scale_steps_up_and_down_with_hysteresis() {
@@ -506,5 +756,21 @@ mod tests {
         assert_eq!(s.target, 1.0);
         assert_eq!(s.shown, 1.0);
         assert_eq!(s.label(), "±1.00");
+    }
+
+    #[test]
+    fn scale_badge_describes_the_visible_range_mid_transition() {
+        let scale = GraphScale {
+            target: 1.0,
+            shown: 0.72,
+        };
+        assert_eq!(scale.label(), "±0.72");
+    }
+
+    #[test]
+    fn sudden_deflection_is_in_range_on_the_first_frame() {
+        let mut scale = GraphScale::default();
+        scale.update(1.0 / 60.0, 0.88, false);
+        assert!(scale.shown >= 0.88 && scale.shown <= 1.0);
     }
 }
